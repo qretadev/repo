@@ -7,7 +7,7 @@ multiple programming languages, with auto-detection.
 
 - **Auto-detection**: detects project types (Node.js, Python, Rust, Go, JVM)
 - **Cross-language commands**: `lint`, `fmt`, `build`, `test` work across all detected projects
-- **Context gathering**: `context` (Phase 2 — currently stubbed)
+- **Context gathering**: `context` — AI-ready repo overview (git, structure, symbols, TODOs, optional analysis/audit)
 - **Mix**: pack a repo into one AI-friendly file via `repomix`
 
 ## Usage
