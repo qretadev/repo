@@ -1,9 +1,8 @@
 //! Eval command — golden-query retrieval evaluation.
 //!
 //! A spec file (`eval.yaml` by default) lists queries with graded expected
-//! results. Each query runs in every requested mode (BM25 and/or the hybrid
-//! semantic pipeline), and the command reports recall@k, MRR, and nDCG@k plus
-//! latency percentiles per mode. Full reports persist under
+//! results. Each query is run and the command reports recall@k, MRR, and
+//! nDCG@k plus latency percentiles. Full reports persist under
 //! `~/.cache/repo/evals/` and a summary event lands in the metrics log, so
 //! `repo metrics` shows the trend across runs — the zg-style paired
 //! comparison, local and repeatable.
@@ -44,8 +43,6 @@ pub struct EvalArgs {
 pub struct EvalSpec {
     /// Top-k cutoff (default 10; `--k` wins).
     pub k: Option<usize>,
-    /// Modes to run: any of `bm25`, `hybrid` (default: both).
-    pub modes: Option<Vec<String>>,
     pub queries: Vec<QuerySpec>,
 }
 
@@ -74,7 +71,6 @@ impl RelevantSpec {
 const TEMPLATE: &str = r#"# Golden-query eval spec for `repo eval` — edit, then run `repo eval`.
 # relevance = the files (and optionally line ranges) a good result must surface.
 k: 10
-modes: [bm25, hybrid]   # hybrid needs the local embed/rerank servers
 queries:
   - q: where do we validate login credentials
     relevant:
@@ -264,22 +260,6 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
     }
     let k = args.k.or(spec.k).unwrap_or(10);
 
-    let modes = match resolve_modes(spec.modes.as_deref()) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
-
-    let settings = match search::semantic::settings_from_config(&root) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{}", format!("Error loading semantic config: {e}").red());
-            return 1;
-        }
-    };
-
     // Ensure the index exists/current once, like `repo search` does.
     if search::index::is_stale(&root)
         || !search::index::index_dir(&root).is_some_and(|d| d.join("meta.json").exists())
@@ -300,34 +280,20 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
     let mut total_runs = 0usize;
     let mut total_errors = 0usize;
 
-    for mode in &modes {
-        let force_bm25 = mode == "bm25";
+    for mode in ["bm25"] {
         let mut per_query: Vec<QueryLine> = Vec::new();
         let mut latencies: Vec<u64> = Vec::new();
         let mut errors = 0usize;
 
-        if mode == "hybrid" {
-            if let Err(e) = search::semantic::build(&root, &settings, false) {
-                // Embeddings unavailable: every hybrid query would fail; skip
-                // the mode rather than produce all-error rows.
-                eprintln!("{}", format!("Skipping hybrid mode: {e}").yellow());
-                continue;
-            }
-        }
-
         for q in &spec.queries {
-            let outcome = search::run_query(
-                search::QueryRequest {
-                    root: &root,
-                    query: &q.q,
-                    limit: k,
-                    lang: None,
-                    path_filter: None,
-                    force_bm25,
-                    source: "eval",
-                },
-                &settings,
-            );
+            let outcome = search::run_query(search::QueryRequest {
+                root: &root,
+                query: &q.q,
+                limit: k,
+                lang: None,
+                path_filter: None,
+                source: "eval",
+            });
             match outcome {
                 Ok(outcome) => {
                     let s = score_query(&outcome.hits, &q.relevant, k);
@@ -359,7 +325,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
         total_errors += errors;
         let n = per_query.len().max(1) as f32;
         report.modes.insert(
-            mode.clone(),
+            mode.to_string(),
             ModeReport {
                 recall: per_query.iter().map(|q| q.recall).sum::<f32>() / n,
                 mrr: per_query.iter().map(|q| q.mrr).sum::<f32>() / n,
@@ -443,21 +409,6 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
         println!("{}", format!("report: {path}").bright_black());
     }
     0
-}
-
-fn resolve_modes(raw: Option<&[String]>) -> anyhow::Result<Vec<String>> {
-    let modes = raw
-        .map(|m| m.to_vec())
-        .unwrap_or_else(|| vec!["bm25".into(), "hybrid".into()]);
-    if modes.is_empty() {
-        anyhow::bail!("spec lists no modes");
-    }
-    for m in &modes {
-        if m != "bm25" && m != "hybrid" {
-            anyhow::bail!("unknown mode {m:?} (expected \"bm25\" and/or \"hybrid\")");
-        }
-    }
-    Ok(modes)
 }
 
 fn sorted(v: &[u64]) -> Vec<u64> {
@@ -565,11 +516,10 @@ mod tests {
     fn spec_parses_optional_fields() {
         let yaml = r#"
 k: 5
-modes: [bm25]
 queries:
   - q: fusion
     relevant:
-      - path: src/search/semantic.rs
+      - path: src/search/index.rs
         grade: 3
   - q: walker
     relevant:

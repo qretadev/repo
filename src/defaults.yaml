@@ -336,26 +336,6 @@ test:
     when: "script('test') && !project('nodejs')"
     cost: 10
 
-# Semantic search (Phase 5). OFF → pure BM25, no network. ON (default) → the
-# local llama.cpp embedder (:8081) + reranker (:8082) MUST be reachable at
-# index/query time, else `repo` fails loudly — never a silent BM25 fallback.
-# `repo search --bm25` forces pure BM25 per-invocation.
-semantic:
-  enabled: true
-  embed_url: ":8081/v1/embeddings"
-  rerank_url: ":8082/v1/rerank"
-  embed_model: "bge-small"
-  rerank_model: "bge-reranker"
-  timeout_secs: 120
-  bm25_candidates: 50
-  dense_candidates: 50
-  rerank_topn: 10
-  # Rerank relevance cutoff. Candidates above it lead the results; rejected
-  # ones only backfill remaining slots in fused order (so a strict reranker
-  # can't erase hits BM25 and dense both surfaced). Lower (or negative) to
-  # trust negative rerank scores as relevant.
-  rerank_threshold: 0.0
-
 # Local telemetry. Every search, index build, and eval run appends one JSON
 # line to ~/.cache/repo/metrics/<repo>.jsonl; `repo metrics` aggregates it and
 # `repo eval` links its reports. The log never leaves the machine. Set

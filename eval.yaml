@@ -1,17 +1,11 @@
 # Golden-query eval for this repository (`repo eval`).
 # Concepts phrased the way a person/agent would ask, not keyword copies of
-# the code, so BM25 and the hybrid pipeline are meaningfully compared.
+# the code, so ranking is meaningfully exercised.
 k: 10
-modes: [bm25, hybrid]
 queries:
   - q: inverted emptiness check broke every symbol lookup
     relevant:
       - path: src/commands/refs.rs
-        grade: 3
-
-  - q: reciprocal rank fusion of lexical and dense rankings
-    relevant:
-      - path: src/search/semantic.rs
         grade: 3
 
   - q: directory walker that respects gitignore rules
@@ -44,11 +38,6 @@ queries:
   - q: gradle task list cached by build file modification times
     relevant:
       - path: src/tasks.rs
-        grade: 2
-
-  - q: retry embedding with halved text when over model context
-    relevant:
-      - path: src/search/semantic.rs
         grade: 2
 
   - q: symbol store tracks file mtimes in sqlite

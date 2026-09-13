@@ -1,6 +1,6 @@
 //! Metrics command — aggregates the local JSONL telemetry log so retrieval
-//! shortcomings are visible: slow stages, zero-result queries, rerank
-//! fallbacks, errors, build history, and eval trends. The log itself lives
+//! shortcomings are visible: slow queries, zero-result queries, errors,
+//! build history, and eval trends. The log itself lives
 //! under `~/.cache/repo/metrics/` (see [`crate::observe`]).
 
 use clap::Args;
@@ -77,12 +77,11 @@ fn print_summary(root: &Path, s: &Summary) {
     println!("\n{}", format!("Searches: {}", s.searches).bold());
     for (mode, stats) in &s.by_mode {
         println!(
-            "  {mode:<9} {:>4} queries   p50 {}   p95 {}   {} zero-result   {} fallbacks   {} errors",
+            "  {mode:<9} {:>4} queries   p50 {}   p95 {}   {} zero-result   {} errors",
             stats.queries,
             fmt_ms(stats.pct(50)),
             fmt_ms(stats.pct(95)),
             stats.zero_result.len(),
-            stats.fallbacks.len(),
             stats.errors,
         );
     }
@@ -102,18 +101,10 @@ fn print_summary(root: &Path, s: &Summary) {
     }
 
     print_shortcoming("Zero-result queries", s, |m| &m.zero_result);
-    print_shortcoming(
-        "Rerank fallbacks (reranker scored every candidate irrelevant)",
-        s,
-        |m| &m.fallbacks,
-    );
 
     if s.builds > 0 {
         println!("\n{}", format!("Index builds: {}", s.builds).bold());
-        for (label, event) in [
-            ("bm25", &s.last_bm25_build),
-            ("semantic", &s.last_semantic_build),
-        ] {
+        for (label, event) in [("bm25", &s.last_bm25_build)] {
             if let Some(e) = event {
                 if e["error"].is_string() {
                     println!(

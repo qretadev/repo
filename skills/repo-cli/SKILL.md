@@ -1,6 +1,6 @@
 ---
 name: repo-cli
-description: Rust CLI that auto-detects project types and runs the right lint/fmt/build/test per language; plus `repo context` (AI-ready snapshot), `repo search` (ranked BM25 + semantic), `repo refs`/`repo symbols` (tree-sitter definitions, references, and repo outline), and `repo mcp` (MCP server exposing all of it to agents). Use for polyglot quality gates, exploring a codebase, finding symbol defs/usages, or gathering LLM context.
+description: Rust CLI that auto-detects project types and runs the right lint/fmt/build/test per language; plus `repo context` (AI-ready snapshot), `repo search` (ranked BM25), `repo refs`/`repo symbols` (tree-sitter definitions, references, and repo outline), and `repo mcp` (MCP server exposing all of it to agents). Use for polyglot quality gates, exploring a codebase, finding symbol defs/usages, or gathering LLM context.
 ---
 
 Auto-detects project types and runs the correct tool per language. Safe in any
@@ -13,9 +13,9 @@ repo — a command only runs when its own config is present.
   security checks and audits with `--cost 10`.
 - **understand** — `context` (`ctx`): AI-ready snapshot (git, metadata, deps,
   TODOs, structure). `--full` adds stats/analysis/audit + a tree-sitter symbol map.
-- **search** — `index` then `search <q>`: hybrid BM25 + semantic (local
-  llama.cpp) ranked search (`--lang` / `--path` / `--json` / `--bm25`).
-  Auto-indexes on first use.
+- **search** — `index` then `search <q>`: ranked BM25 search over
+  definition-aligned chunks, with identifier expansion so `get user` matches
+  `getUserName` (`--lang` / `--path` / `--json`). Auto-indexes on first use.
 - **symbols** — `symbols` builds a tree-sitter store (Rust/Python/Go/TS/JS);
   `refs [symbol]` shows definitions + impl/method hierarchy + importers +
   references (exact; skips comments/strings). No symbol → full repo outline.

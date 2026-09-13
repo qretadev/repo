@@ -32,6 +32,40 @@ repo test --watch      # watch mode (if supported)
 repo mix               # repomix passthrough
 ```
 
+## Search
+
+`repo index` / `repo search` build and query a local, definition-aware code index:
+
+- File discovery respects `.gitignore`/`.ignore` rules, skips hidden entries, and
+  caps file size at 1 MiB (the `ignore` walker — no `rg` subprocess). The same
+  walker feeds the search index, the symbol store, and `context`.
+- Chunks are definition-aligned (tree-sitter): one chunk per top-level symbol,
+  with the symbol breadcrumb ranked into the token stream. Languages without a
+  grammar fall back to overlapping line windows.
+- Indexing is incremental: an mtime diff re-chunks only changed, added, or
+  removed files. `repo index --force` rebuilds from scratch.
+- Retrieval is BM25 over those chunks, with identifiers pre-expanded into
+  sub-tokens so `get user` matches `getUserName`. `--lang` / `--path` filter
+  inside the query. No model server, no network, sub-millisecond queries.
+
+## Evaluation & telemetry
+
+Retrieval quality and behavior are measurable and reviewable out of the box:
+
+- `repo eval` — runs the golden queries in `eval.yaml` (this repo ships one)
+  and reports recall@k, MRR, nDCG@k, and latency percentiles. Full reports
+  persist under `~/.cache/repo/evals/`;
+  `repo eval --init` writes a starter spec for another repository.
+- `repo metrics` — aggregates the local JSONL telemetry log
+  (`~/.cache/repo/metrics/`): query counts and latency percentiles,
+  zero-result queries, errors, index-build history, and eval trends.
+  `--tail N` shows raw events; `--json` emits the summary.
+- `repo search -v` prints each query's trace (timing and candidate count).
+
+Recording is local-only and on by default; disable with
+`observability.enabled: false` in repo.yaml (or `log_queries: false` to keep
+only a query hash). Logs rotate at 10 MB.
+
 ## Global options
 
 - `--full`: run all commands, including heavy ones (> 5s).

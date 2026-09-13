@@ -3,7 +3,7 @@
 //! Every search, index build, and eval run appends one JSON line to a
 //! per-repository event log under `~/.cache/repo/metrics/<key>.jsonl` (keyed
 //! like the other caches, by canonical root). `repo metrics` aggregates the
-//! log — stage timings, zero-result queries, rerank fallbacks, errors, build
+//! log — stage timings, zero-result queries, errors, build
 //! history, eval trends — and `repo eval` links its full reports (under
 //! `~/.cache/repo/evals/`) from an event.
 //!
@@ -182,8 +182,8 @@ pub fn append_event(root: &Path, kind: &str, mut fields: serde_json::Value) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
 }
 
-/// Record an index-build (or embedding-build) outcome. Wrapped around
-/// `index::build` / `semantic::build` so every caller reports uniformly.
+/// Record an index-build outcome. Wrapped around `index::build` so every
+/// caller reports uniformly.
 pub fn record_build(
     root: &Path,
     store: &str,
@@ -275,18 +275,12 @@ pub fn summarize(events: &[serde_json::Value]) -> Summary {
                     if results == 0 {
                         stats.zero_result.push(query.clone());
                     }
-                    if event["fallback"].as_bool().unwrap_or(false) {
-                        stats.fallbacks.push(query.clone());
-                    }
                     stats.samples.push(Sample { query, ms, results });
                 }
             }
             "index_build" => {
                 summary.builds += 1;
-                match event["store"].as_str().unwrap_or("") {
-                    "semantic" => summary.last_semantic_build = Some(event.clone()),
-                    _ => summary.last_bm25_build = Some(event.clone()),
-                }
+                summary.last_bm25_build = Some(event.clone());
             }
             "eval_run" => summary.evals.push(event.clone()),
             _ => {}
@@ -299,8 +293,6 @@ pub fn summarize(events: &[serde_json::Value]) -> Summary {
             .sort_by(|a, b| b.ms.cmp(&a.ms).then(b.results.cmp(&a.results)));
         stats.zero_result.sort();
         stats.zero_result.dedup();
-        stats.fallbacks.sort();
-        stats.fallbacks.dedup();
     }
     summary.evals.reverse(); // newest first
     summary
@@ -317,8 +309,6 @@ pub struct ModeStats {
     pub samples: Vec<Sample>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub zero_result: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub fallbacks: Vec<String>,
 }
 
 impl ModeStats {
@@ -344,8 +334,6 @@ pub struct Summary {
     pub by_mode: std::collections::BTreeMap<String, ModeStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bm25_build: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_semantic_build: Option<serde_json::Value>,
     /// Eval runs, newest first (summary only — full reports live on disk).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evals: Vec<serde_json::Value>,
@@ -366,21 +354,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn search_event(mode: &str, ms: u64, results: u64, fallback: bool) -> serde_json::Value {
+    fn search_event(mode: &str, ms: u64, results: u64) -> serde_json::Value {
         json!({
             "kind": "search", "mode": mode, "total_ms": ms, "results": results,
-            "fallback": fallback, "query": format!("q{ms}"),
+            "query": format!("q{ms}"),
         })
     }
 
     #[test]
     fn summarize_groups_by_mode_and_flags_shortcomings() {
         let events = vec![
-            search_event("bm25", 5, 10, false),
-            search_event("bm25", 50, 0, false),
-            search_event("semantic", 900, 3, false),
-            search_event("semantic", 1200, 4, true),
-            json!({"kind": "search", "mode": "semantic", "error": "rerank server returned HTTP 500", "total_ms": 10, "query": "boom"}),
+            search_event("bm25", 5, 10),
+            search_event("bm25", 50, 0),
+            search_event("bm25", 900, 3),
+            search_event("bm25", 1200, 4),
+            json!({"kind": "search", "mode": "bm25", "error": "index read failed", "total_ms": 10, "query": "boom"}),
             json!({"kind": "index_build", "store": "bm25", "files": 3, "chunks": 9, "rebuilt": true, "incremental": true, "ms": 12}),
             json!({"kind": "eval_run", "report": "x.json"}),
         ];
@@ -390,16 +378,11 @@ mod tests {
         assert_eq!(s.builds, 1);
 
         let bm25 = &s.by_mode["bm25"];
-        assert_eq!(bm25.queries, 2);
+        assert_eq!(bm25.queries, 5);
+        assert_eq!(bm25.errors, 1);
         assert_eq!(bm25.zero_result, vec!["q50".to_string()]);
-        assert_eq!(bm25.pct(50), 5);
-        assert_eq!(bm25.pct(95), 50);
-
-        let sem = &s.by_mode["semantic"];
-        assert_eq!(sem.queries, 3);
-        assert_eq!(sem.errors, 1);
-        assert_eq!(sem.fallbacks, vec!["q1200".to_string()]);
-        assert_eq!(sem.pct(50), 900);
+        assert_eq!(bm25.pct(50), 50);
+        assert_eq!(bm25.pct(95), 1200);
 
         assert_eq!(s.last_bm25_build.as_ref().unwrap()["chunks"], 9);
         assert_eq!(s.evals.len(), 1);

@@ -150,7 +150,7 @@ enum Cmd {
 
     /// Evaluate retrieval quality against a golden-query spec.
     ///
-    /// Runs each query in `eval.yaml` through the BM25 and hybrid semantic
+    /// Runs each query in `eval.yaml` through the BM25
     /// pipelines and reports recall@k, MRR, nDCG@k, and latency percentiles
     /// per mode. Full reports are saved under `~/.cache/repo/evals/` and
     /// summarized in the metrics log, so runs are comparable over time.
@@ -161,7 +161,7 @@ enum Cmd {
     ///
     /// Summarizes the local JSONL event log (`~/.cache/repo/metrics/`):
     /// per-mode query counts and latency percentiles, zero-result queries,
-    /// rerank fallbacks, errors, index-build history, and eval trends.
+    /// errors, index-build history, and eval trends.
     /// `--tail N` prints raw events; `--json` emits the summary as JSON.
     Metrics(MetricsArgs),
 
