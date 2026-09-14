@@ -53,7 +53,7 @@ The actionable overlaps: **call edges** are wanted by all three; **search** and 
 |---|---|---|
 | `graft build` / `crg build` (no LLM) | `repo symbols` | Equivalent intent — deterministic tree-sitter symbol extraction |
 | `graft callers` / `crg query_graph` | `repo refs <symbol>` | Overlaps — defs + importers + references. **No call edges** (gap) |
-| `graft ask` / `crg semantic_search` | `repo search` (BM25) | Different ranking; no semantic layer yet (planned) |
+| `graft ask` / `crg semantic_search` | `repo search` (BM25) | Different ranking; no semantic layer — built, measured, removed (X3) |
 | `graft grep` | `repo search` + `repo refs` | Partial — not grouped by symbol (gap G3) |
 | `crg detect_changes` (risk review) | (none) | **Gap C1** — CRG's moat |
 | `crg get_hub/bridge_nodes` | (none) | Gap C4 — graph analytics |
@@ -92,7 +92,7 @@ CREATE TABLE call_edges (
 **CRG:** add a language by mapping `extensions → grammar + {function/class/import/call node-types}` in config. **40+ languages**, no fork, no per-language code.
 **`repo`:** language definitions are **hardcoded** Rust match-arms (`src/symbols/parse.rs:86 def_kind`, `lang.rs`). Detection is already data-driven (YAML+CEL); only parsing is hardcoded. 5 grammars only.
 **Delta:** move node-type tables into config (extend `defaults.yaml` or a `languages.toml`); generic walker extracts symbols. Mechanism for grammar availability to be decided (dynamic `.so` load vs. broad static linking) — see PLAN.md Pillar 1.
-**Effort:** M–L. **Leverage:** H — unblocks both better semantic indexing (symbol-aware chunks) *and* call-edge extraction across all languages.
+**Effort:** M–L. **Leverage:** H — unblocks both better chunking (symbol-aware) *and* call-edge extraction across all languages.
 
 #### G1. `repo map` — repo orientation (Graft `graft map` / CRG `architecture_overview`)
 Directory clusters + per-dir hubs + global hotspots, ranked by in-edge degree. We store symbols + (soon) edges; in-degree is a `GROUP BY` count. **Effort:** S–M. **Leverage:** H.
@@ -130,17 +130,43 @@ Resolve `self.router.get()` → `APIRouter.get` via constructor assignments + an
 #### G8. MCP server (Graft 6 tools / CRG 30 tools)
 Expose `refs`/`search`/`symbols`/`map`/`review` as MCP tools. Rust MCP SDK exists. **Effort:** M. **Leverage:** M–H.
 
-### Tier C — Needs a model (decided: externalize to local llama.cpp)
+### Tier C — Needs a model (tried, reverted)
 
-#### X3. Semantic search — dense + reranker (minni Stage 2/3, CRG embeddings)
-Our `repo search` is BM25-only; it fails on conceptual queries (`"how does authentication work"` → noise). **Decision: implement 3-stage hybrid (BM25 ∪ dense → cross-encoder rerank), externalizing inference to a local llama.cpp server. BM25-only when unconfigured; hard-fail if configured but server down.** See PLAN.md Pillar 2.
+#### X3. Semantic search — dense + reranker — BUILT, MEASURED, REMOVED (2026-09-14)
+Shipped as a 3-stage hybrid (BM25 ∪ dense → RRF fusion → cross-encoder rerank)
+against a local llama.cpp serving bge-small + bge-reranker-v2-m3. Removed after
+measuring it on a 16-query conceptual eval spec — same corpus, same index:
+
+| pipeline | recall@10 | MRR | nDCG@10 | p50 |
+| --- | --- | --- | --- | --- |
+| **BM25 only** | **1.00** | **0.91** | **0.93** | **0 ms** |
+| fused, no rerank | 0.97 | 0.80 | 0.85 | 30 ms |
+| fused + rerank | 0.97 | 0.90 | 0.92 | 2228 ms |
+
+The premise — "BM25 fails on conceptual queries" — did not survive contact with
+a spec built out of conceptual queries. Identifier expansion (`get user` →
+`getUserName`) already carries most of what the dense stage was meant to add.
+Worse, dense retrieval *diluted* a lexically-good ranking, and the cross-encoder
+was merely repairing that damage: the full hybrid only drew level with plain
+BM25, at roughly 2000x the latency, while making a local model server a hard
+runtime dependency (fail-stop, by design, when unreachable).
+
+Two implementation bugs found along the way, both fixed before the final
+measurement so the comparison was fair: llama.cpp returns rerank *logits*, not
+the 0..1 the OpenAI-shaped `relevance_score` field implies, so a `> 0.0` cutoff
+rejected nearly every candidate; and the rejected tail was then backfilled in
+fused order, discarding the cross-encoder ordering that had just been paid for.
+Even fully fixed (1.00/1.00/1.00), the win did not justify seconds per query.
+
+**Revisit only with evidence** — a corpus where BM25 measurably fails, not an
+intuition that it should.
 
 #### G9/X4. Monorepo / multi-repo scoping
 Graft `--in <scope>`; CRG multi-repo registry + daemon. We `chdir` to a single `.git`. **Effort:** M. **Leverage:** M.
 
 ### Tier D — Out of ethos (product decisions, not gaps)
 
-- **G10 / C-wiki** LLM concept nodes / wiki generation — conflicts with zero-LLM default (we've chosen semantic *search*, not LLM *summaries*).
+- **G10 / C-wiki** LLM concept nodes / wiki generation — conflicts with zero-LLM default (no model in the loop at all; see X3).
 - **G11** Agent wiring (`graft init`) — we already ship `skills/repo-cli/`; deterministic, lower priority.
 - **G12** Interactive viz (CRG D3 / Graft viewer) — could emit static mermaid/SVG far more cheaply.
 - **C8** GitHub Action + `fail-on-risk` merge gate — CI-native; feasible once C1 lands.
@@ -154,7 +180,6 @@ classDiagram
   class repo_imports { source_file target }
   class repo_call_edges { caller_id callee_id line }
   class repo_test_edges { test_id target_id }
-  class repo_embeddings { chunk_id vector model }
   class graft_nodes { summary crux sources_hash links }
   class crg_edges { src dst kind confidence score }
   class crg_communities { node_id cluster }
@@ -162,47 +187,43 @@ classDiagram
   repo_symbols --> repo_call_edges : X1 planned
   repo_symbols --> repo_test_edges : C2 planned
   note for repo_call_edges "MISSING — blocks X1/G1/G3/G4/C1"
-  note for repo_embeddings "X3 planned (llama.cpp sidecar)"
   note for graft_nodes "LLM summaries (deferred)"
   note for crg_edges "kind=call/inherit/test\n+ confidence tiers (C6)"
 ```
 
-`repo` today: `symbols`, `imports`, `tracked_files`, `meta`. The **call_edges** table is the single schema change that unlocks the most Tier-A gaps across *both* competitors. `embeddings` is the search-tier addition (Pillar 2).
+`repo` today: `symbols`, `imports`, `tracked_files`, `meta`. The **call_edges** table is the single schema change that unlocks the most Tier-A gaps across *both* competitors.
 
 ## 5. Recommended roadmap (decided direction)
 
-Three pillars, sequenced. Detail in **PLAN.md**.
+Two pillars, sequenced. Detail in **PLAN.md**.
 
 ```mermaid
 flowchart LR
   X2["X2 data-driven tree-sitter\n(broad langs)"] --> X1["X1 call_edges table"]
-  X2 --> X3["X3 semantic search\n(local llama.cpp)"]
   X1 --> G1["G1 repo map"]
   X1 --> C1["C1 diff→risk review"]
   C1 --> C4["C4 graph analytics"]
   C1 --> C8["C8 CI merge gate"]
   style X2 fill:#2d6a4f,color:#fff
-  style X3 fill:#1e3a5f,color:#fff
   style C1 fill:#7a2d2d,color:#fff
 ```
 
-1. **Pillar 1 — Data-driven tree-sitter (X2).** Foundational: broad language support for both semantic indexing and CRG features.
-2. **Pillar 2 — Semantic search via local llama.cpp (X3).** 3-stage hybrid; BM25-only default; fail-loud if configured-but-down.
-3. **Pillar 3 — CRG integration.** `call_edges` (X1) → blast radius → `repo map` (G1) → diff/risk review (C1) → analytics (C4) → CI gate (C8).
+1. **Pillar 1 — Data-driven tree-sitter (X2).** Foundational: broad language support for both chunking and CRG features.
+2. **Pillar 2 — CRG integration.** `call_edges` (X1) → blast radius → `repo map` (G1) → diff/risk review (C1) → analytics (C4) → CI gate (C8).
 
 **Deferred until deliberate product call:** LLM summaries (G10), viz (G12), hooks/daemon (C9).
 
 ## 6. Our moat (strengths to keep)
 
 - **Full dev-ops lifecycle** — `lint`/`fmt`/`build`/`test`/`install`/`dev`/`run`, data-driven via YAML+CEL, multi-language. Neither competitor has this.
-- **Zero-LLM default** — runs anywhere, air-gapped, `$0`. Semantic is opt-in via a local llama.cpp the user controls (no cloud key, no bundled model weights).
+- **Zero-LLM, full stop** — runs anywhere, air-gapped, `$0`. No embeddings, no model server, no sockets: the binary never opens a network connection (see X3).
 - **`repo context`** — one-shot AI-ready context with parallel gatherers (git/metadata/rules/graph/todos/tests/readme/structure/tree + opt-in stats/analysis/audit).
 - **`repo mix`** — repomix packing into a single AI-friendly file.
 - **Cost-tiered command gating** (`--cost N`) — CI-friendly, skip-expensive-by-default.
 
 ## 7. Where competitors are weak (our wedge)
 
-- **CRG search MRR 0.35** — "ranking needs improvement." Our BM25 + identifier expansion is already competitive lexically; semantic will leapfrog.
+- **CRG search MRR 0.35** — "ranking needs improvement." Our BM25 + identifier expansion measures 0.91 MRR on conceptual queries, with no model (see X3).
 - **CRG impact "recall 1.0" is circular** — ground truth derived from the same graph; real avg precision **0.55** (deliberately over-predictive). A more precise blast-radius is a real differentiator.
 - **CRG flow detection 33% recall**; co-change mode broken.
-- **CRG heavy optional deps** (embeddings/igraph/jedi/tiktoken). We externalize the model to llama.cpp and stay a single lean binary + one small HTTP client.
+- **CRG heavy optional deps** (embeddings/igraph/jedi/tiktoken). We ship a single lean binary with no model, no sidecar, and no HTTP client.
