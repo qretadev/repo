@@ -42,7 +42,7 @@ pub struct QueryRequest<'a> {
 }
 
 /// Run a BM25 query, record a telemetry event, and return hits + trace. The
-/// single entry point shared by the CLI, the MCP server, and `repo eval`.
+/// single entry point shared by the CLI `search` command and `repo eval`.
 pub fn run_query(req: QueryRequest<'_>) -> Result<QueryOutcome> {
     let QueryRequest {
         root,
