@@ -550,7 +550,7 @@ fn python_imports(tree: &Tree, content: &str, file_path: &str) -> Vec<ImportEdge
                     if let Some(c) = node.child(j as u32) {
                         match c.kind() {
                             "dotted_name" => {
-                                push_py(&mut out, file_path, c.utf8_text(bytes).unwrap_or(""))
+                                push_py(&mut out, file_path, c.utf8_text(bytes).unwrap_or(""));
                             }
                             "aliased_import" => {
                                 if let Some(orig) = c.child(0) {
@@ -645,10 +645,10 @@ fn py_from_module(node: &Node, bytes: &[u8]) -> String {
                         if let Some(rc) = c.child(j as u32) {
                             match rc.kind() {
                                 "import_prefix" => {
-                                    dots = rc.utf8_text(bytes).unwrap_or("").to_string()
+                                    dots = rc.utf8_text(bytes).unwrap_or("").to_string();
                                 }
                                 "dotted_name" => {
-                                    module = rc.utf8_text(bytes).unwrap_or("").to_string()
+                                    module = rc.utf8_text(bytes).unwrap_or("").to_string();
                                 }
                                 _ => {}
                             }

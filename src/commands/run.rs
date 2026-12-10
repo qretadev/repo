@@ -61,6 +61,7 @@ pub fn run(d: &Detector, _g: &Globals, args: &RunArgs) -> i32 {
         name: found.display(),
         cmd: found.argv,
         cost: 0,
+        report: false,
     };
     let opts = RunOptions {
         verbose: true,

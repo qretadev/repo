@@ -76,7 +76,7 @@ pub fn run(d: &Detector, _g: &Globals, args: &ContextArgs) -> i32 {
     let base = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("{}", format!("Error: {}", e).red());
+            eprintln!("{}", format!("Error: {e}").red());
             return 1;
         }
     };
@@ -84,16 +84,16 @@ pub fn run(d: &Detector, _g: &Globals, args: &ContextArgs) -> i32 {
     let output = match compute(d, &base, args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{}", format!("Error: {}", e).red());
+            eprintln!("{}", format!("Error: {e}").red());
             return 1;
         }
     };
 
     if let Some(file) = &args.output {
         match std::fs::write(file, &output) {
-            Ok(_) => println!("{}", format!("Context written to {}", file).green()),
+            Ok(()) => println!("{}", format!("Context written to {file}").green()),
             Err(e) => {
-                eprintln!("{}", format!("Error writing file: {}", e).red());
+                eprintln!("{}", format!("Error writing file: {e}").red());
                 return 1;
             }
         }
@@ -107,7 +107,12 @@ pub fn run(d: &Detector, _g: &Globals, args: &ContextArgs) -> i32 {
     0
 }
 
-fn compute(d: &Detector, base: &std::path::Path, args: &ContextArgs) -> anyhow::Result<String> {
+/// Build the context document for the `context` command.
+pub(crate) fn compute(
+    d: &Detector,
+    base: &std::path::Path,
+    args: &ContextArgs,
+) -> anyhow::Result<String> {
     if args.git_only {
         return Ok(match context::gather_git(base) {
             Some(git) => serde_json::to_string_pretty(&git)

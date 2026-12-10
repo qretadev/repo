@@ -25,6 +25,10 @@ _common:
   prettier: &prettier "glob('.prettierrc*') || glob('prettier.config.*')"
   typescript: &typescript "glob('tsconfig*.json')"
   ruff: &ruff "glob('pyproject.toml') || glob('.ruff.toml') || glob('ruff.toml')"
+  # VoidZero tools (oxc stack) — preferred over their legacy counterparts
+  # when the repo is wired for them; eslint/prettier stay as fallbacks.
+  oxlint: &oxlint "glob('.oxlintrc*') || contains('package.json', '\"oxlint\"')"
+  oxfmt: &oxfmt "glob('.oxfmtrc*') || contains('package.json', '\"oxfmt\"')"
 
 projects:
   rust:
@@ -128,30 +132,46 @@ projects:
         - { path: src/cli.ts, purpose: "CLI entry point" }
         - { path: src/index.ts, purpose: "Main entry point" }
     lint:
+      - name: Oxlint
+        cmd: npx oxlint
+        fix: npx oxlint --fix
+        when: *oxlint
       - name: ESLint
         cmd: npx eslint .
         fix: npx eslint --fix .
-        when: *eslint
+        when: >
+          (glob('.eslintrc*') || glob('eslint.config.*'))
+          && !(glob('.oxlintrc*') || contains('package.json', '"oxlint"'))
       - name: Type Check
         cmd: npx tsc --noEmit
         when: *typescript
       - name: Format Check
         cmd: npx prettier --check .
         fix: npx prettier --write .
-        when: *prettier
+        when: >
+          (glob('.prettierrc*') || glob('prettier.config.*'))
+          && !(glob('.oxfmtrc*') || contains('package.json', '"oxfmt"'))
       - name: Security Audit
         cmd: "{pm} audit"
         when: "glob('package.json')"
         cost: 10
         security: true
     fmt:
+      - name: Oxfmt
+        cmd: npx oxfmt --write
+        check: npx oxfmt --check
+        when: *oxfmt
       - name: Prettier
         cmd: npx prettier --log-level warn --write .
         check: npx prettier --log-level warn --check .
-        when: *prettier
+        when: >
+          (glob('.prettierrc*') || glob('prettier.config.*'))
+          && !(glob('.oxfmtrc*') || contains('package.json', '"oxfmt"'))
       - name: ESLint --fix
         cmd: npx eslint --fix .
-        when: *eslint
+        when: >
+          (glob('.eslintrc*') || glob('eslint.config.*'))
+          && !(glob('.oxlintrc*') || contains('package.json', '"oxlint"'))
     build:
       - name: Build
         cmd: "{pm} run build"
@@ -282,6 +302,7 @@ projects:
         when: "!glob('pom.xml')"
 
 # --- universal commands (top-level, apply to all projects) ---
+# (code health — Hotspot/Antipat — is native, wired in lint.rs step 0)
 lint:
   - name: Semgrep
     cmd: npx -y semgrep scan --config auto
@@ -318,6 +339,12 @@ lint:
     fix: npx prettier --write .
     when: >
       (glob('.prettierrc*') || glob('prettier.config.*'))
+      && !project('nodejs')
+  - name: Oxfmt Check
+    cmd: npx oxfmt --check
+    fix: npx oxfmt --write
+    when: >
+      (glob('.oxfmtrc*') || contains('package.json', '"oxfmt"'))
       && !project('nodejs')
 
 fmt:

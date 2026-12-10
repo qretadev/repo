@@ -59,8 +59,7 @@ pub fn source_files(root: &Path) -> Vec<(String, u64)> {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         out.push((rel.to_string_lossy().replace('\\', "/"), mtime));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -177,9 +176,9 @@ mod tests {
         fs::write(tmp.join("keep.rs"), "fn keep() {}\n").unwrap();
 
         let files = list_source_files(&tmp);
-        assert!(files.contains(&"keep.rs".to_string()), "got: {files:?}");
+        assert!(files.iter().any(|i| i == "keep.rs"), "got: {files:?}");
         assert!(!files.iter().any(|f| f.contains("generated/")));
-        assert!(!files.contains(&"secret.rs".to_string()));
+        assert!(!files.iter().any(|i| i == "secret.rs"));
         fs::remove_dir_all(&tmp).ok();
     }
 

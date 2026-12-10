@@ -28,6 +28,9 @@ pub struct CommandDef {
     /// when a project-defined `lint` task takes over — security is orthogonal
     /// to whatever the project's own lint script does.
     pub security: bool,
+    /// Stdout is the product (delta/finding reports) — print it even on
+    /// success instead of swallowing it behind the ✓ line.
+    pub report: bool,
 }
 
 impl CommandDef {
@@ -231,6 +234,7 @@ impl Detector {
             fix_cmd: None,
             cost: 0,
             security: false,
+            report: false,
         })
     }
 
@@ -408,6 +412,8 @@ struct CommandRaw {
     cost: u32,
     #[serde(default)]
     security: bool,
+    #[serde(default)]
+    report: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -599,6 +605,7 @@ fn build_cmd(raw: &CommandRaw, pm: &str) -> anyhow::Result<CommandDef> {
         check_cmd: raw.check.as_ref().map(|s| sub_pm(s, pm)),
         cost: raw.cost,
         security: raw.security,
+        report: raw.report,
     })
 }
 
@@ -625,13 +632,11 @@ fn eval_intel(ctx: &ContextDef, cel: &Context) -> Intelligence {
     let stack = ctx
         .stack
         .as_ref()
-        .map(|s| cel_or_literal(s, cel))
-        .unwrap_or_default();
+        .map_or_default(|s| cel_or_literal(s, cel));
     let runtime = ctx
         .runtime
         .as_ref()
-        .map(|r| cel_or_literal(r, cel))
-        .unwrap_or_default();
+        .map_or_default(|r| cel_or_literal(r, cel));
     let arch = if ctx.cli.as_ref().is_some_and(|p| eval_bool(p, cel)) {
         "CLI"
     } else if ctx.library.as_ref().is_some_and(|p| eval_bool(p, cel)) {

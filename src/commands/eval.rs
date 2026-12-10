@@ -68,7 +68,7 @@ impl RelevantSpec {
     }
 }
 
-const TEMPLATE: &str = r#"# Golden-query eval spec for `repo eval` — edit, then run `repo eval`.
+const TEMPLATE: &str = r"# Golden-query eval spec for `repo eval` — edit, then run `repo eval`.
 # relevance = the files (and optionally line ranges) a good result must surface.
 k: 10
 queries:
@@ -77,7 +77,7 @@ queries:
       - path: src/auth.rs
         # lines: [10, 40]   # hit must overlap this range
         # grade: 3          # nDCG weight (default 1)
-"#;
+";
 
 // ---------------------------------------------------------------------------
 // metrics
@@ -161,7 +161,7 @@ pub fn score_query(hits: &[Hit], expected: &[RelevantSpec], k: usize) -> QuerySc
         }
         relevance.push(grade);
     }
-    let mut ideal: Vec<f32> = expected.iter().map(|e| e.grade()).collect();
+    let mut ideal: Vec<f32> = expected.iter().map(RelevantSpec::grade).collect();
     ideal.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     QueryScore {
         recall: recall_at_k(matched, expected.len()),
@@ -346,7 +346,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
         return 1;
     }
 
-    report.ran_at = crate::observe::now_iso();
+    report.ran_at = observe::now_iso();
     let report_json = serde_json::to_string_pretty(&report).unwrap_or_default();
 
     // Persist the full report; link it from a summary telemetry event.
@@ -370,7 +370,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
             json!({"recall": m.recall, "mrr": m.mrr, "ndcg": m.ndcg, "p50_ms": m.p50_ms, "p95_ms": m.p95_ms, "errors": m.errors}),
         );
     }
-    crate::observe::append_event(
+    observe::append_event(
         &root,
         "eval_run",
         json!({"k": k, "queries": spec.queries.len(), "modes": modes_summary, "report": report_path}),
@@ -426,7 +426,7 @@ fn fmt_ms(ms: u64) -> String {
 }
 
 fn search_report_dir(root: &Path) -> Option<PathBuf> {
-    crate::observe::reports_dir(root)
+    observe::reports_dir(root)
 }
 
 #[cfg(test)]

@@ -96,7 +96,7 @@ fn cache_base() -> Option<PathBuf> {
 pub(crate) fn fnv1a64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
-        h ^= *b as u64;
+        h ^= u64::from(*b);
         h = h.wrapping_mul(0x100000001b3);
     }
     h
@@ -180,7 +180,7 @@ fn update_incremental(
     diff: &FileDiff,
 ) -> Result<BuildStats> {
     let index = Index::open_in_dir(dir)?;
-    let (_, fields) = make_schema_for(&index.schema());
+    let ((), fields) = make_schema_for(&index.schema());
     let mut writer = index.writer(50_000_000)?;
 
     for rel in diff.removed.iter().chain(&diff.changed) {
@@ -295,7 +295,7 @@ pub fn search(
     let reader = index.reader()?;
     let searcher = reader.searcher();
 
-    let (_, fields) = make_schema_for(&index.schema());
+    let ((), fields) = make_schema_for(&index.schema());
     let qp = QueryParser::for_index(&index, vec![fields.tokens]);
     let user = match qp.parse_query(query) {
         Ok(q) => q,
@@ -467,8 +467,7 @@ fn make_schema_for(schema: &Schema) -> ((), Fields) {
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

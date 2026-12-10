@@ -44,7 +44,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &MetricsArgs) -> i32 {
 
     if let Some(n) = args.tail {
         for event in events.iter().rev().take(n).rev() {
-            println!("{}", event);
+            println!("{event}");
         }
         return 0;
     }
@@ -62,10 +62,10 @@ pub fn run(_d: &Detector, _g: &Globals, args: &MetricsArgs) -> i32 {
 }
 
 fn print_summary(root: &Path, s: &Summary) {
-    let root_name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.display().to_string());
+    let root_name = root.file_name().map_or_else(
+        || root.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     println!(
         "{}",
         format!("Telemetry for {root_name} — {} events", s.events).bold()
@@ -104,30 +104,29 @@ fn print_summary(root: &Path, s: &Summary) {
 
     if s.builds > 0 {
         println!("\n{}", format!("Index builds: {}", s.builds).bold());
-        for (label, event) in [("bm25", &s.last_bm25_build)] {
-            if let Some(e) = event {
-                if e["error"].is_string() {
-                    println!(
-                        "  last {label}: {}",
-                        format!("ERROR {}", e["error"].as_str().unwrap_or("")).red()
-                    );
-                } else {
-                    let kind = if e["rebuilt"].as_bool().unwrap_or(false) {
-                        if e["incremental"].as_bool().unwrap_or(false) {
-                            "incremental"
-                        } else {
-                            "full"
-                        }
+        let (label, event) = ("bm25", &s.last_bm25_build);
+        if let Some(e) = event {
+            if e["error"].is_string() {
+                println!(
+                    "  last {label}: {}",
+                    format!("ERROR {}", e["error"].as_str().unwrap_or("")).red()
+                );
+            } else {
+                let kind = if e["rebuilt"].as_bool().unwrap_or(false) {
+                    if e["incremental"].as_bool().unwrap_or(false) {
+                        "incremental"
                     } else {
-                        "up to date"
-                    };
-                    println!(
-                        "  last {label}: {kind}, {} files, {} chunks, {}",
-                        e["files"],
-                        e["chunks"],
-                        fmt_ms(e["ms"].as_u64().unwrap_or(0)),
-                    );
-                }
+                        "full"
+                    }
+                } else {
+                    "up to date"
+                };
+                println!(
+                    "  last {label}: {kind}, {} files, {} chunks, {}",
+                    e["files"],
+                    e["chunks"],
+                    fmt_ms(e["ms"].as_u64().unwrap_or(0)),
+                );
             }
         }
     }

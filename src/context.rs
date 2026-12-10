@@ -105,8 +105,7 @@ fn read_json(base: &Path, rel: &str) -> Option<Value> {
 
 fn basename(base: &Path) -> String {
     base.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".to_string())
+        .map_or_else(|| "repo".to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Run a command silently, returning (success, stdout). Never panics.
@@ -201,13 +200,12 @@ pub fn gather_git(base: &Path) -> Option<GitContext> {
         ],
         base,
     )
-    .map(|s| {
+    .map_or_default(|s| {
         s.lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+    });
 
     let (mut staged, mut modified, mut untracked) = (0usize, 0usize, 0usize);
     if let Some(status) = capture_ok("git", &["status", "--short"], base) {
@@ -237,7 +235,7 @@ fn format_git(git: &GitContext) -> String {
     let mut lines = vec!["## Git Context".to_string()];
     lines.push(format!("// Branch: {}", git.branch));
     if let Some(c) = &git.last_commit {
-        lines.push(format!("// Last commit: {}", c));
+        lines.push(format!("// Last commit: {c}"));
     }
     if git.staged + git.modified > 0 {
         lines.push(format!(
@@ -272,7 +270,7 @@ fn gather_intelligence(detector: &Detector) -> String {
         .iter()
         .find_map(|i| (!i.runtime.is_empty()).then(|| i.runtime.clone()))
         .unwrap_or_default();
-    let arch = intels.first().map(|i| i.arch.as_str()).unwrap_or("CLI");
+    let arch = intels.first().map_or("CLI", |i| i.arch.as_str());
     let mut gates: Vec<String> = vec![];
     for i in &intels {
         for g in &i.gates {
@@ -283,9 +281,9 @@ fn gather_intelligence(detector: &Detector) -> String {
     }
 
     let mut line = stack;
-    line.push_str(&format!("→{}", arch));
+    line.push_str(&format!("→{arch}"));
     if !runtime.is_empty() {
-        line.push_str(&format!("|{}", runtime));
+        line.push_str(&format!("|{runtime}"));
     }
     if !gates.is_empty() {
         line.push_str(&format!(" {}", gates.join(":")));
@@ -399,7 +397,7 @@ fn gather_metadata(base: &Path, flags: Flags) -> String {
         ] {
             if let Some(c) = read_rel(base, rel) {
                 let head: String = c.lines().take(60).collect::<Vec<_>>().join("\n");
-                sections.push(format!("$ head -60 {}", label));
+                sections.push(format!("$ head -60 {label}"));
                 sections.push(head);
                 break;
             }
@@ -420,47 +418,47 @@ fn gather_code_rules(base: &Path) -> String {
             let mut ts_rules_owned: Vec<String> = vec![];
             if opts
                 .get("strict")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 ts_rules.push("- Use strict type checking");
             }
             if opts
                 .get("noUncheckedIndexedAccess")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 ts_rules.push("- No unchecked indexed access");
             }
             if opts
                 .get("noImplicitReturns")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 ts_rules.push("- Explicit return statements");
             }
             if opts
                 .get("noUnusedLocals")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 ts_rules.push("- No unused locals");
             }
             if opts
                 .get("noUnusedParameters")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 ts_rules.push("- No unused parameters");
             }
             for key in ["module", "target"] {
                 if let Some(v) = opts.get(key).and_then(|v| v.as_str()) {
-                    ts_rules_owned.push(format!("- {}: {}", key, v));
+                    ts_rules_owned.push(format!("- {key}: {v}"));
                 }
             }
             if !ts_rules.is_empty() {
                 rules.push("## TypeScript Rules".to_string());
-                rules.extend(ts_rules.iter().map(|s| s.to_string()));
+                rules.extend(ts_rules.iter().map(std::string::ToString::to_string));
             }
             if !ts_rules_owned.is_empty() {
                 if !rules.iter().any(|r| r == "## TypeScript Rules") {
@@ -501,7 +499,7 @@ fn gather_code_rules(base: &Path) -> String {
             }
             if !e.is_empty() {
                 rules.push("## ESLint Rules".to_string());
-                rules.extend(e.iter().map(|s| s.to_string()));
+                rules.extend(e.iter().map(std::string::ToString::to_string));
             }
             break;
         }
@@ -522,13 +520,13 @@ pub fn gather_file_listing(base: &Path, max_depth: u8) -> String {
     if ok && !out.trim().is_empty() {
         let mut raw: Vec<String> = out
             .lines()
-            .map(|l| l.trim())
+            .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(|l| {
                 if l.starts_with("./") {
                     l.to_string()
                 } else {
-                    format!("./{}", l)
+                    format!("./{l}")
                 }
             })
             .filter(|l| l != "./" && l != "./.." && !l.ends_with('/'))
@@ -538,7 +536,7 @@ pub fn gather_file_listing(base: &Path, max_depth: u8) -> String {
         let mut groups: Vec<(String, Vec<String>)> = vec![];
         for line in &raw {
             let (dir, file) = match line.rsplit_once('/') {
-                Some((d, f)) => (format!("{}/", d), f.to_string()),
+                Some((d, f)) => (format!("{d}/"), f.to_string()),
                 None => (String::new(), line.clone()),
             };
             if let Some((_, files)) = groups.iter_mut().find(|(d, _)| d == &dir) {
@@ -598,7 +596,7 @@ fn gather_stats(base: &Path) -> String {
     }
     let data: Value = match serde_json::from_str(&out) {
         Ok(v) => v,
-        Err(e) => return format!("$ tokei --output json\nSkipped: {}", e),
+        Err(e) => return format!("$ tokei --output json\nSkipped: {e}"),
     };
     let Some(obj) = data.as_object() else {
         return "$ tokei --output json\nSkipped: unexpected output".to_string();
@@ -609,13 +607,15 @@ fn gather_stats(base: &Path) -> String {
         if key == "Total" || key == "total" {
             continue;
         }
-        if let Some(code) = val.get("code").and_then(|c| c.as_u64()) {
-            let comments = val.get("comments").and_then(|c| c.as_u64()).unwrap_or(0);
+        if let Some(code) = val.get("code").and_then(serde_json::Value::as_u64) {
+            let comments = val
+                .get("comments")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
             let files = val
                 .get("reports")
                 .and_then(|r| r.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
+                .map_or(0, std::vec::Vec::len);
             langs.push((key, code, comments, files));
         }
     }
@@ -628,17 +628,13 @@ fn gather_stats(base: &Path) -> String {
     let (mut tc, mut tcm, mut tf) = (0u64, 0u64, 0usize);
     for (name, code, comments, files) in &langs {
         sections.push(format!(
-            "{}: {} code, {} comments ({} files)",
-            name, code, comments, files
+            "{name}: {code} code, {comments} comments ({files} files)"
         ));
         tc += code;
         tcm += comments;
         tf += files;
     }
-    sections.push(format!(
-        "Total: {} code, {} comments ({} files)",
-        tc, tcm, tf
-    ));
+    sections.push(format!("Total: {tc} code, {tcm} comments ({tf} files)"));
     sections.join("\n")
 }
 
@@ -652,7 +648,7 @@ fn codebase_fingerprint(base: &Path) -> String {
             "{}:{}{}",
             base.display(),
             h,
-            status.map(|s| format!("-{}", s)).unwrap_or_default()
+            status.map_or_default(|s| format!("-{s}"))
         );
     }
     if base.join("package.json").exists() {
@@ -669,8 +665,7 @@ fn codebase_fingerprint(base: &Path) -> String {
         base.display(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_millis())
     )
 }
 
@@ -713,7 +708,7 @@ fn gather_analysis(base: &Path) -> String {
     }
     let data: Value = match serde_json::from_str(&out) {
         Ok(v) => v,
-        Err(e) => return format!("$ semgrep scan --config auto --json\nSkipped: {}", e),
+        Err(e) => return format!("$ semgrep scan --config auto --json\nSkipped: {e}"),
     };
 
     let output = match data.get("results").and_then(|r| r.as_array()) {
@@ -753,7 +748,7 @@ fn gather_analysis(base: &Path) -> String {
                 let line = f
                     .get("start")
                     .and_then(|s| s.get("line"))
-                    .and_then(|l| l.as_u64())
+                    .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 let severity = f
                     .get("extra")
@@ -762,7 +757,7 @@ fn gather_analysis(base: &Path) -> String {
                     .unwrap_or("INFO")
                     .to_uppercase();
                 let rule = f.get("check_id").and_then(|c| c.as_str()).unwrap_or("?");
-                sections.push(format!("- {}:{} [{}] {}", rel, line, severity, rule));
+                sections.push(format!("- {rel}:{line} [{severity}] {rule}"));
             }
             sections.join("\n")
         }
@@ -779,7 +774,7 @@ fn gather_analysis(base: &Path) -> String {
         let map = cache.as_object_mut().unwrap();
         map.insert(
             fingerprint,
-            json!({ "output": output, "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }),
+            json!({ "output": output, "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }),
         );
         let _ = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
         let _ = fs::write(
@@ -797,7 +792,7 @@ fn parse_npm_audit(stdout: &str, pm: &str) -> Option<String> {
     let data: Value = serde_json::from_str(stdout).ok()?;
     let vulns = data.get("vulnerabilities").and_then(|v| v.as_object())?;
     if vulns.is_empty() {
-        return Some(format!("$ {} audit --json\nNo known vulnerabilities.", pm));
+        return Some(format!("$ {pm} audit --json\nNo known vulnerabilities."));
     }
     let mut entries: Vec<(&String, &Value)> = vulns.iter().collect();
     entries.sort_by_key(|(_, v)| match v.get("severity").and_then(|s| s.as_str()) {
@@ -821,7 +816,7 @@ fn parse_npm_audit(stdout: &str, pm: &str) -> Option<String> {
             .unwrap_or("unknown")
             .to_uppercase();
         let range = info.get("range").and_then(|r| r.as_str()).unwrap_or("");
-        lines.push(format!("- [{}] {} {}", severity, name, range));
+        lines.push(format!("- [{severity}] {name} {range}"));
     }
     Some(lines.join("\n"))
 }
@@ -862,7 +857,7 @@ fn parse_cargo_audit(stdout: &str) -> Option<String> {
             .and_then(|p| p.get("name"))
             .and_then(|n| n.as_str())
             .unwrap_or("?");
-        lines.push(format!("- [{}] {}: {} ({})", severity, pkg, title, id));
+        lines.push(format!("- [{severity}] {pkg}: {title} ({id})"));
     }
     Some(lines.join("\n"))
 }
@@ -1042,7 +1037,7 @@ fn gather_symbols(base: &Path) -> String {
     const CAP: usize = 400;
 
     for rel in crate::search::discovery::list_source_files(base) {
-        if language_for_path(std::path::Path::new(&rel)).is_none() {
+        if language_for_path(Path::new(&rel)).is_none() {
             continue;
         }
         let Some(content) = read_rel(base, &rel) else {
@@ -1125,7 +1120,7 @@ fn gather_todos(base: &Path) -> Vec<String> {
         };
         let content = content.trim();
         let content = clean_re.replace(content, "").to_string();
-        let entry = format!("{}: {}", num, content);
+        let entry = format!("{num}: {content}");
         if let Some((_, items)) = groups.iter_mut().find(|(f, _)| f == file) {
             items.push(entry);
         } else {
@@ -1138,9 +1133,9 @@ fn gather_todos(base: &Path) -> Vec<String> {
         if items.len() == 1 {
             out.push(format!("- {}:{}", file, items[0]));
         } else {
-            out.push(format!("- {}:", file));
+            out.push(format!("- {file}:"));
             for item in items {
-                out.push(format!("  - {}", item));
+                out.push(format!("  - {item}"));
             }
         }
     }
@@ -1154,7 +1149,7 @@ fn gather_test_patterns(base: &Path) -> String {
     if !ok {
         return String::new();
     }
-    let file = out.lines().map(|l| l.trim()).find(|l| !l.is_empty());
+    let file = out.lines().map(str::trim).find(|l| !l.is_empty());
     let Some(file) = file else {
         return String::new();
     };
@@ -1162,7 +1157,7 @@ fn gather_test_patterns(base: &Path) -> String {
         return String::new();
     };
     let head: String = content.lines().take(20).collect::<Vec<_>>().join("\n");
-    format!("## Test Patterns\n```typescript\n{}\n```", head)
+    format!("## Test Patterns\n```typescript\n{head}\n```")
 }
 
 // ============ code patterns ============
@@ -1174,7 +1169,7 @@ fn gather_code_patterns(base: &Path) -> String {
     }
     let files: Vec<&str> = out
         .lines()
-        .map(|l| l.trim())
+        .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     if files.is_empty() {
@@ -1236,7 +1231,7 @@ fn gather_readme(base: &Path) -> Option<String> {
         String::new()
     };
     let body = included.join("\n");
-    Some(format!("## README{}\n{}", suffix, body))
+    Some(format!("## README{suffix}\n{body}"))
 }
 
 // ============ structure ============
@@ -1250,7 +1245,7 @@ fn gather_structure(base: &Path) -> (Vec<String>, Vec<String>, usize) {
             if name.starts_with('.') {
                 continue;
             }
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
             if is_dir {
                 dirs.push(name.clone());
             }
@@ -1262,11 +1257,11 @@ fn gather_structure(base: &Path) -> (Vec<String>, Vec<String>, usize) {
     if let Ok(rd) = fs::read_dir(base.join("src")) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                dirs.push(format!("src/{}", name));
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(format!("src/{name}"));
             }
             if matches!(name.as_str(), "cli.ts" | "index.ts" | "main.rs" | "lib.rs") {
-                entries.push(format!("src/{}", name));
+                entries.push(format!("src/{name}"));
             }
         }
     }
@@ -1307,7 +1302,7 @@ fn build_tree(dir: &Path, prefix: &str, depth: u8, max_depth: u8, lines: &mut Ve
                 )
         })
         .collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
 
     let total = entries.len();
     for (i, entry) in entries.iter().enumerate() {
@@ -1315,7 +1310,7 @@ fn build_tree(dir: &Path, prefix: &str, depth: u8, max_depth: u8, lines: &mut Ve
         let connector = if is_last { "└── " } else { "├── " };
         let child_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
         let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         lines.push(format!(
             "{}{}{}{}",
             prefix,
@@ -1422,7 +1417,7 @@ pub fn gather(detector: &Detector, base: &Path, opts: &ContextOptions) -> anyhow
         .as_ref()
         .and_then(|g| g.remote_url.clone())
         .unwrap_or_else(|| basename(base));
-    lines.push(format!("// Repository: {}", name));
+    lines.push(format!("// Repository: {name}"));
     lines.push(String::new());
 
     lines.push(intel);
@@ -1495,7 +1490,7 @@ pub fn gather(detector: &Detector, base: &Path, opts: &ContextOptions) -> anyhow
         lines.push(format!("Entry points: {}", entry_points.join(", ")));
     }
     if test_count > 0 {
-        lines.push(format!("Test files: {} found", test_count));
+        lines.push(format!("Test files: {test_count} found"));
     }
     if !dirs.is_empty() {
         lines.push(format!("Directories: {}", dirs.join(", ")));
@@ -1548,10 +1543,10 @@ pub fn format_simple(base: &Path) -> String {
         if !git.is_null() {
             lines.push("## Git".to_string());
             if let Some(b) = git.get("branch").and_then(|v| v.as_str()) {
-                lines.push(format!("- **Branch:** `{}`", b));
+                lines.push(format!("- **Branch:** `{b}`"));
             }
             if let Some(c) = git.get("last_commit").and_then(|v| v.as_str()) {
-                lines.push(format!("- **Last Commit:** {}", c));
+                lines.push(format!("- **Last Commit:** {c}"));
             }
             lines.push(String::new());
         }
@@ -1565,9 +1560,9 @@ pub fn format_simple(base: &Path) -> String {
                 .collect();
             lines.push(format!("Directories: {}", names.join(", ")));
         }
-        if let Some(tc) = s.get("testCount").and_then(|v| v.as_u64()) {
+        if let Some(tc) = s.get("testCount").and_then(serde_json::Value::as_u64) {
             if tc > 0 {
-                lines.push(format!("Tests: {} files", tc));
+                lines.push(format!("Tests: {tc} files"));
             }
         }
     }

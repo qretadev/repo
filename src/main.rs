@@ -4,6 +4,7 @@
 use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
 use std::process;
+mod codehealth;
 mod commands;
 mod context;
 mod detect;
@@ -14,9 +15,9 @@ mod symbols;
 mod tasks;
 
 use commands::{
-    build::BuildArgs, context::ContextArgs, eval::EvalArgs, fmt::FmtArgs, index::IndexArgs,
-    lint::LintArgs, metrics::MetricsArgs, mix::MixArgs, refs::RefsArgs, run::RunArgs,
-    search::SearchArgs, symbols::SymbolsArgs, test::TestArgs,
+    antipat::AntipatArgs, build::BuildArgs, context::ContextArgs, eval::EvalArgs, fmt::FmtArgs,
+    index::IndexArgs, lint::LintArgs, metrics::MetricsArgs, mix::MixArgs, refs::RefsArgs,
+    run::RunArgs, search::SearchArgs, symbols::SymbolsArgs, test::TestArgs,
 };
 use detect::Detector;
 
@@ -30,6 +31,8 @@ const EXAMPLES: &str = "\
 Examples:
     repo lint --list              show what would run, run nothing
     repo lint                     run lightweight linters (cost 0)
+    repo antipat                  anti-pattern scan (all findings, every run)
+    repo antipat --lang rust --json --fail   machine-readable, gate on findings
     repo --cost 10 lint           include expensive checks (audit, semgrep, gitleaks)
     repo lint -t rust             one project type only
     repo lint --fix               auto-fix where possible
@@ -78,6 +81,14 @@ enum Cmd {
     /// go vet/staticcheck, Checkstyle/Detekt) plus universal checks. Exits
     /// non-zero if any check fails; with --fix it auto-fixes and keeps going.
     Lint(LintArgs),
+
+    /// Anti-pattern scan above the lint floor (merged from ~/bin/antipat).
+    ///
+    /// Reports all current antipattern findings on every run. Cached state is
+    /// recorded but never suppresses output, so repeat scans re-show issues.
+    /// --lang filters one language, --json emits machine-readable findings,
+    /// --fail exits 1 when anything is found.
+    Antipat(AntipatArgs),
 
     /// Format source files across detected project types.
     ///
@@ -164,7 +175,6 @@ enum Cmd {
     /// errors, index-build history, and eval trends.
     /// `--tail N` prints raw events; `--json` emits the summary as JSON.
     Metrics(MetricsArgs),
-
 }
 
 fn main() -> anyhow::Result<()> {
@@ -188,6 +198,7 @@ fn main() -> anyhow::Result<()> {
 
     let code = match command {
         Cmd::Lint(a) => commands::lint::run(&detector, &globals, &a),
+        Cmd::Antipat(a) => commands::antipat::run(&a),
         Cmd::Fmt(a) => commands::fmt::run(&detector, &globals, &a),
         Cmd::Build(a) => commands::build::run(&detector, &globals, &a),
         Cmd::Test(a) => commands::test::run(&detector, &globals, &a),

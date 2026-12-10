@@ -12,7 +12,7 @@
 ///
 /// Each maximal run of `[A-Za-z0-9]` is treated as an identifier. For every
 /// identifier we emit the identifier itself, then each sub-word split out by
-/// camelCase / PascalCase / digit boundaries (snake_case is handled implicitly
+/// camelCase / `PascalCase` / digit boundaries (`snake_case` is handled implicitly
 /// since `_` is an identifier boundary). All sub-words are lowercased.
 pub fn expand(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -38,7 +38,7 @@ pub fn expand(text: &str) -> String {
 }
 
 /// Yield maximal runs of ASCII alphanumeric characters (the `_` separator is a
-/// boundary, which is what gives us snake_case splitting for free).
+/// boundary, which is what gives us `snake_case` splitting for free).
 fn identifier_runs(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();

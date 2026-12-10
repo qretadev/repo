@@ -104,7 +104,7 @@ pub fn run(_detector: &Detector, globals: &Globals, args: &SearchArgs) -> i32 {
     let terms: Vec<String> = args
         .query
         .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .collect();
 
     println!(
@@ -124,10 +124,8 @@ pub fn run(_detector: &Detector, globals: &Globals, args: &SearchArgs) -> i32 {
     0
 }
 
-fn index_exists(root: &std::path::Path) -> bool {
-    search::index::index_dir(root)
-        .map(|d| d.join("meta.json").exists())
-        .unwrap_or(false)
+pub(crate) fn index_exists(root: &std::path::Path) -> bool {
+    search::index::index_dir(root).is_some_and(|d| d.join("meta.json").exists())
 }
 
 /// Print the lines of a chunk that contain any query term, plus `ctx` lines of

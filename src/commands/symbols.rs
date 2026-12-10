@@ -24,12 +24,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &SymbolsArgs) -> i32 {
 
     match symbols::build(&root, args.force) {
         Ok(stats) => {
-            if !stats.rebuilt {
-                println!(
-                    "{}",
-                    format!("Symbol store up to date ({} definitions).", stats.defs).green()
-                );
-            } else {
+            if stats.rebuilt {
                 println!(
                     "{}",
                     format!(
@@ -37,6 +32,11 @@ pub fn run(_d: &Detector, _g: &Globals, args: &SymbolsArgs) -> i32 {
                         stats.files, stats.defs, stats.imports
                     )
                     .green()
+                );
+            } else {
+                println!(
+                    "{}",
+                    format!("Symbol store up to date ({} definitions).", stats.defs).green()
                 );
             }
             0

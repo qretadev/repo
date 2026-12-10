@@ -857,11 +857,11 @@ Verification tasks
 test - Runs the unit tests.
 check";
         let tasks = parse_gradle_tasks(out);
-        assert!(tasks.contains(&"assemble".to_string()));
-        assert!(tasks.contains(&"build".to_string()));
-        assert!(tasks.contains(&"test".to_string()));
-        assert!(tasks.contains(&"check".to_string()));
-        assert!(!tasks.contains(&"Build".to_string()));
+        assert!(tasks.iter().any(|i| i == "assemble"));
+        assert!(tasks.iter().any(|i| i == "build"));
+        assert!(tasks.iter().any(|i| i == "test"));
+        assert!(tasks.iter().any(|i| i == "check"));
+        assert!(!tasks.iter().any(|i| i == "Build"));
         assert!(!tasks.iter().any(|t| t == "Tasks"), "header line excluded");
     }
 

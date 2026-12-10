@@ -21,6 +21,8 @@ pub struct Task {
     pub name: String,
     pub cmd: Vec<String>,
     pub cost: u32,
+    /// Print captured stdout even on success (report-bearing checks).
+    pub report: bool,
 }
 
 impl Task {
@@ -29,6 +31,7 @@ impl Task {
             name: name.into(),
             cmd: cmd.to_vec(),
             cost: 0,
+            report: false,
         }
     }
 }
@@ -41,6 +44,7 @@ pub struct RunResult {
     pub stderr: String,
     pub cmd: Vec<String>,
     pub duration_ms: u128,
+    pub report: bool,
 }
 
 impl RunResult {
@@ -53,14 +57,23 @@ impl RunResult {
             stderr: reason,
             cmd: task.cmd.clone(),
             duration_ms,
+            report: task.report,
         }
     }
 
     /// Print the ✓ / ✗+details line for this result.
-    fn report(&self) {
+    pub(crate) fn report(&self) {
         if self.success {
             let timing = format!(" ({:.2}s)", self.duration_ms as f64 / 1000.0).dimmed();
             println!("{} {}{}", "✓".green(), self.name, timing);
+            // Report-bearing checks: their stdout IS the finding (delta
+            // reports exit 0 on purpose) — a quiet ✓ would swallow it.
+            if self.report {
+                let out = self.stdout.trim();
+                if !out.is_empty() {
+                    println!("{out}");
+                }
+            }
             return;
         }
         eprintln!();
@@ -97,17 +110,19 @@ fn with_color_env(expr: Expression) -> Expression {
 
 pub fn run_command(task: &Task, opts: &RunOptions) -> RunResult {
     let start = Instant::now();
-    let mut expr = with_color_env(duct::cmd(&task.cmd[0], &task.cmd[1..])).stdin_null();
+    let mut expr = duct::cmd(&task.cmd[0], &task.cmd[1..]).stdin_null();
     if let Some(dir) = &opts.cwd {
         expr = expr.dir(dir);
     }
-    // Expensive commands (cost ≥ 10) stream live; cheap ones capture unless --verbose.
+    // Expensive commands (cost ≥ 10) stream live; cheap ones capture unless
+    // --verbose.
     let stream = opts.verbose || task.cost >= 10;
     let expr = if stream {
         expr
     } else {
         expr.stdout_capture().stderr_capture()
     };
+    let expr = with_color_env(expr);
 
     match expr.unchecked().run() {
         Ok(out) => RunResult {
@@ -118,6 +133,7 @@ pub fn run_command(task: &Task, opts: &RunOptions) -> RunResult {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             cmd: task.cmd.clone(),
             duration_ms: start.elapsed().as_millis(),
+            report: task.report,
         },
         Err(e) => RunResult::failed(task, e.to_string(), start.elapsed().as_millis()),
     }
@@ -141,6 +157,7 @@ pub fn run_commands(tasks: &[Task], opts: &RunOptions) -> Vec<RunResult> {
                     stderr: String::from("worker thread panicked"),
                     cmd: vec![],
                     duration_ms: 0,
+                    report: false,
                 })
             })
             .collect::<Vec<_>>()

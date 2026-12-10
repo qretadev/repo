@@ -25,15 +25,15 @@ pub fn run(_d: &Detector, _g: &Globals, args: &IndexArgs) -> i32 {
 
     match search::index::build(&root, args.force) {
         Ok(stats) => {
-            if !stats.rebuilt {
+            if stats.rebuilt {
                 println!(
                     "{}",
-                    format!("Index up to date ({} files).", stats.files).green()
+                    format!("Indexed {} files, {} chunks.", stats.files, stats.chunks).green()
                 );
             } else {
                 println!(
                     "{}",
-                    format!("Indexed {} files, {} chunks.", stats.files, stats.chunks).green()
+                    format!("Index up to date ({} files).", stats.files).green()
                 );
             }
         }

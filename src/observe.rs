@@ -154,8 +154,7 @@ pub fn append_event(root: &Path, kind: &str, mut fields: serde_json::Value) {
 
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let obj = fields.as_object_mut().expect("event body is a JSON object");
     obj.insert("ts".into(), json!(now));
     obj.insert("iso".into(), json!(iso_from_unix(now)));
@@ -246,8 +245,7 @@ fn iso_from_unix(secs: u64) -> String {
 pub fn now_iso() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     iso_from_unix(secs)
 }
 
