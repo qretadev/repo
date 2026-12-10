@@ -39,31 +39,6 @@ pub struct Plan {
     pub mode: Mode,
 }
 
-/// Result of a command core: process exit code plus every executed command's
-/// captured result.
-pub struct CoreResult {
-    pub exit_code: i32,
-    /// Human-readable failure reason for pre-execution errors (e.g. unknown
-    /// project-type filter); `None` once commands actually ran.
-    pub error: Option<String>,
-    // Per-command results for callers that report them; the CLI paths
-    // currently consume only exit_code.
-    #[allow(dead_code)]
-    pub results: Vec<RunResult>,
-}
-
-impl CoreResult {
-    /// Derive the exit code from the results (1 when any command failed).
-    pub fn from_results(results: Vec<RunResult>) -> Self {
-        let exit_code = i32::from(!all_ok(&results));
-        Self {
-            exit_code,
-            error: None,
-            results,
-        }
-    }
-}
-
 /// True when every command in the group succeeded.
 pub fn all_ok(results: &[RunResult]) -> bool {
     results.iter().all(|r| r.success)
@@ -79,7 +54,7 @@ pub fn execute(
     detected: &[&ProjectType],
     plan: &Plan,
     opts: &RunOptions,
-) -> CoreResult {
+) -> i32 {
     let mut ran = false;
     let mut results = Vec::new();
 
@@ -96,12 +71,7 @@ pub fn execute(
             }
             let r = run_group(&universal, opts, &plan.mode);
             if !all_ok(&r) && !plan.continue_on_error {
-                results.extend(r);
-                return CoreResult {
-                    exit_code: 1,
-                    error: None,
-                    results,
-                };
+                return 1;
             }
             results.extend(r);
         }
@@ -119,25 +89,12 @@ pub fn execute(
         }
         let r = run_group(&commands, opts, &plan.mode);
         if !all_ok(&r) && !plan.continue_on_error {
-            results.extend(r);
-            return CoreResult {
-                exit_code: 1,
-                error: None,
-                results,
-            };
+            return 1;
         }
         results.extend(r);
     }
 
-    if ran {
-        CoreResult::from_results(results)
-    } else {
-        CoreResult {
-            exit_code: 0,
-            error: None,
-            results,
-        }
-    }
+    i32::from(ran && !all_ok(&results))
 }
 
 /// Apply the cost filter (if enabled) to a command list.
@@ -164,8 +121,8 @@ pub fn opts(g: &Globals) -> RunOptions {
 }
 
 /// Run one group of commands, resolving argv via `mode`. Returns the captured
-/// results (already reported by `run_commands`). Public so
-/// lint/fmt can drive their preference-ordered groups.
+/// results (already reported by `run_commands`). Public so lint/fmt can
+/// drive their preference-ordered groups.
 pub fn run_group(cmds: &[CommandDef], opts: &RunOptions, mode: &Mode) -> Vec<RunResult> {
     let tasks: Vec<Task> = cmds
         .iter()
@@ -188,6 +145,7 @@ pub fn live(d: &Detector, detected: &[&ProjectType], kind: Kind, header: &str) -
         ..Default::default()
     };
     println!("{}", header.bold());
+    let mut failed = false;
     for project in detected {
         let commands = d.get_applicable(project.commands.get(kind));
         if commands.is_empty() {
@@ -203,7 +161,8 @@ pub fn live(d: &Detector, detected: &[&ProjectType], kind: Kind, header: &str) -
                 report: c.report,
             })
             .collect();
-        run_commands(&tasks, &opts);
+        let results = run_commands(&tasks, &opts);
+        failed |= !all_ok(&results);
     }
-    0
+    i32::from(failed)
 }

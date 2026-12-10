@@ -9,9 +9,8 @@ use colored::Colorize;
 use serde_json::json;
 use std::collections::HashSet;
 
-use crate::detect::Detector;
 use crate::symbols::{self, DefKind, Definition};
-use crate::Globals;
+use std::path::Path;
 
 #[derive(Args)]
 pub struct RefsArgs {
@@ -27,19 +26,11 @@ pub struct RefsArgs {
     pub json: bool,
 }
 
-pub fn run(_d: &Detector, _g: &Globals, args: &RefsArgs) -> i32 {
-    let root = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
-
+pub fn run(root: &Path, args: &RefsArgs) -> i32 {
     // Ensure the store is current before querying. `build` is a no-op when the
     // store is fresh; otherwise (missing, schema-bumped/empty, or source
     // changed) it rebuilds — so refs never silently serve stale/empty data.
-    if let Err(e) = ensure_store(&root) {
+    if let Err(e) = ensure_store(root) {
         eprintln!("{}", format!("Error: {e}").red());
         return 1;
     }
@@ -47,10 +38,10 @@ pub fn run(_d: &Detector, _g: &Globals, args: &RefsArgs) -> i32 {
     // No symbol (or blank) → list the symbols available for lookup.
     let symbol = match args.symbol.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s,
-        _ => return list_symbols(&root, args.json),
+        _ => return list_symbols(root, args.json),
     };
 
-    let data = match refs_data(&root, symbol, args.defs_only) {
+    let data = match refs_data(root, symbol, args.defs_only) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{}", format!("Error: {e}").red());
@@ -91,7 +82,7 @@ pub(crate) fn ensure_store(root: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Everything known about one symbol, split for rendering. Shared by the CLI
+/// Everything known about one symbol, split for rendering.
 pub(crate) struct RefsData {
     /// Definitions of the type itself (kind != impl).
     pub type_defs: Vec<Definition>,
@@ -253,13 +244,13 @@ pub(crate) fn refs_data(
     let methods = if defs_only {
         Vec::new()
     } else {
-        symbols::children(root, symbol).unwrap_or_default()
+        symbols::children(root, symbol)?
     };
 
     let importers = if defs_only {
         Vec::new()
     } else {
-        symbols::importers(root, symbol).unwrap_or_default()
+        symbols::importers(root, symbol)?
     };
 
     let mut refs = if defs_only {

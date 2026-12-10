@@ -18,7 +18,7 @@ Three tools, three centers of gravity. The overlaps are real but partial.
 | LLM/embeddings | summaries (provider key) | optional embeddings (sentence-transformers/Gemini/OpenAI/Voyage) | none |
 | Languages | tree-sitter, broad | **40+** + data-driven `languages.toml` | 5 hardcoded grammars |
 | Persistence | `graft/*.md` (committed) + `wiring.json` | SQLite in `.code-review-graph/` (gitignored) | Tantivy index + SQLite symbol store (gitignored) |
-| Dev-ops commands | none | none | `lint` `fmt` `build` `test` `install` `dev` `run` `mix` |
+| Dev-ops commands | none | none | `lint` `fmt` `build` `test` `run` `mix` |
 | Search | in-edge-coupled ranking, grouped by symbol | FTS5 + optional vector (MRR 0.35, self-admittedly weak) | BM25 over 64-line chunks |
 | MCP | yes (6 tools) | **yes (30 tools)** | none |
 
@@ -57,7 +57,7 @@ The actionable overlaps: **call edges** are wanted by all three; **search** and 
 | `graft grep` | `repo search` + `repo refs` | Partial — not grouped by symbol (gap G3) |
 | `crg detect_changes` (risk review) | (none) | **Gap C1** — CRG's moat |
 | `crg get_hub/bridge_nodes` | (none) | Gap C4 — graph analytics |
-| (none) | `repo lint/fmt/build/test/install/dev/run` | **Both Graft & CRG lack dev-ops** — our moat |
+| (none) | `repo lint/fmt/build/test/run` | **Both Graft & CRG lack dev-ops** — our moat |
 | (none) | `repo context` / `repo mix` | **Both lack one-shot context + repomix** |
 | `crg serve` / `graft mcp` | (none) | Gap G8 — MCP server |
 | `crg visualize` / `graft viz` | (none) | Gap G12 — graph viewer |
@@ -215,7 +215,7 @@ flowchart LR
 
 ## 6. Our moat (strengths to keep)
 
-- **Full dev-ops lifecycle** — `lint`/`fmt`/`build`/`test`/`install`/`dev`/`run`, data-driven via YAML+CEL, multi-language. Neither competitor has this.
+- **Full dev-ops lifecycle** — `lint`/`fmt`/`build`/`test`/`run`, data-driven via YAML+CEL, multi-language. Neither competitor has this.
 - **Zero-LLM, full stop** — runs anywhere, air-gapped, `$0`. No embeddings, no model server, no sockets: the binary never opens a network connection (see X3).
 - **`repo context`** — one-shot AI-ready context with parallel gatherers (git/metadata/rules/graph/todos/tests/readme/structure/tree + opt-in stats/analysis/audit).
 - **`repo mix`** — repomix packing into a single AI-friendly file.

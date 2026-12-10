@@ -1,19 +1,15 @@
-//! Build command.
-//! Note: `--check` is cosmetic only (changes the header text); build never
-//! selects `check_cmd` variants — it always runs `cmd`. This mirrors the TS.
+//! Build command. There is no `--check` mode: cheaper check-flavoured
+//! entries (e.g. rust `cargo check`) are separate commands, gated by
+//! cost like everything else.
 
-use crate::commands::common::{execute, opts, CoreResult, Mode, Plan};
+use crate::commands::common::{execute, opts, Mode, Plan};
 use crate::detect::{Detector, Kind};
-use crate::run::RunOptions;
 use crate::Globals;
 use clap::Args;
 use colored::Colorize;
 
 #[derive(Args)]
 pub struct BuildArgs {
-    /// Run check/verify commands instead of full build (cosmetic; runs `cmd`)
-    #[arg(long)]
-    pub check: bool,
     /// List build commands without running
     #[arg(long)]
     pub list: bool,
@@ -25,29 +21,17 @@ pub fn run(d: &Detector, g: &Globals, args: &BuildArgs) -> i32 {
         return 0;
     }
 
-    core(d, g, args, &opts(g)).exit_code
-}
-
-/// Build orchestration for the CLI.
-pub fn core(d: &Detector, g: &Globals, args: &BuildArgs, opts: &RunOptions) -> CoreResult {
+    let opts = opts(g);
     let detected = d.detect_project_types();
     if detected.is_empty() {
         println!("{}", "No buildable projects detected".yellow());
-        return CoreResult {
-            exit_code: 0,
-            error: None,
-            results: Vec::new(),
-        };
+        return 0;
     }
 
     if g.verbose {
         let h = format!(
             "{} projects{}",
-            if args.check {
-                "🔍 Checking"
-            } else {
-                "🔨 Building"
-            },
+            "🔨 Building",
             if g.cost > 0 {
                 format!(" (cost ≤ {})", g.cost)
             } else {
@@ -64,5 +48,5 @@ pub fn core(d: &Detector, g: &Globals, args: &BuildArgs, opts: &RunOptions) -> C
         continue_on_error: false,
         mode: Mode::Normal,
     };
-    execute(d, g, &detected, &plan, opts)
+    execute(d, g, &detected, &plan, &opts)
 }

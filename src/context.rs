@@ -5,7 +5,7 @@
 //! single document. Tool-backed gatherers shell out to fd/rg/tokei/semgrep/audit
 //! — degrading gracefully (a "Skipped:" note) when a tool is missing or fails.
 
-use crate::detect::Detector;
+use crate::detect::{static_regex, Detector};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -679,6 +679,35 @@ fn semgrep_cache_file() -> Option<PathBuf> {
     )
 }
 
+/// Bound the semgrep cache: drop entries older than 7 days (or with no
+/// usable timestamp), then keep only the 128 newest. Without this the
+/// cache file grows by one entry per distinct codebase fingerprint
+/// forever.
+fn prune_semgrep_cache(cache: &mut Value, now: u64) {
+    const MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+    const MAX_ENTRIES: usize = 128;
+    let Some(map) = cache.as_object_mut() else {
+        return;
+    };
+    map.retain(|_, v| {
+        v.get("timestamp")
+            .and_then(Value::as_u64)
+            .is_some_and(|t| now.saturating_sub(t) < MAX_AGE_SECS)
+    });
+    if map.len() > MAX_ENTRIES {
+        let mut entries: Vec<(u64, String)> = map
+            .iter()
+            .map(|(k, v)| (v["timestamp"].as_u64().unwrap_or(0), k.clone()))
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.0));
+        let drop: HashSet<&str> = entries[MAX_ENTRIES..]
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect();
+        map.retain(|k, _| !drop.contains(k.as_str()));
+    }
+}
+
 fn gather_analysis(base: &Path) -> String {
     if !bin_exists("semgrep") {
         return "$ semgrep scan --config auto --json\nSkipped: semgrep not installed (brew install semgrep)".to_string();
@@ -771,11 +800,12 @@ fn gather_analysis(base: &Path) -> String {
         if !cache.is_object() {
             cache = json!({});
         }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        prune_semgrep_cache(&mut cache, now);
         let map = cache.as_object_mut().unwrap();
-        map.insert(
-            fingerprint,
-            json!({ "output": output, "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }),
-        );
+        map.insert(fingerprint, json!({ "output": output, "timestamp": now }));
         let _ = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
         let _ = fs::write(
             &path,
@@ -934,23 +964,21 @@ fn gather_import_graph(base: &Path, flags: Flags) -> String {
 
     // Warm per-language regexes once (never compile a regex inside the file loop).
     if flags.rust {
-        let _ = RE_RUST_MOD.get_or_init(|| Regex::new(r"(?m)^mod\s+(\w+)").unwrap());
-        let _ = RE_RUST_USE.get_or_init(|| Regex::new(r"use\s+(crate|super)::([\w:]+)").unwrap());
+        let _ = RE_RUST_MOD.get_or_init(|| static_regex(r"(?m)^mod\s+(\w+)"));
+        let _ = RE_RUST_USE.get_or_init(|| static_regex(r"use\s+(crate|super)::([\w:]+)"));
     } else if flags.python {
-        let _ = RE_PY_FROM.get_or_init(|| Regex::new(r"from\s+(\.[\w.]*)\s+import").unwrap());
+        let _ = RE_PY_FROM.get_or_init(|| static_regex(r"from\s+(\.[\w.]*)\s+import"));
     } else if flags.go {
-        let _ = RE_GO_BLOCK.get_or_init(|| Regex::new(r"import\s*\(([\s\S]*?)\)").unwrap());
-        let _ = RE_GO_QUOTED.get_or_init(|| Regex::new(r#""([^"]+)""#).unwrap());
-        let _ = RE_GO_SINGLE.get_or_init(|| Regex::new(r#"import\s+"([^"]+)""#).unwrap());
+        let _ = RE_GO_BLOCK.get_or_init(|| static_regex(r"import\s*\(([\s\S]*?)\)"));
+        let _ = RE_GO_QUOTED.get_or_init(|| static_regex(r#""([^"]+)""#));
+        let _ = RE_GO_SINGLE.get_or_init(|| static_regex(r#"import\s+"([^"]+)""#));
     } else {
         let _ = RE_TS_IMPORT.get_or_init(|| {
-            Regex::new(
+            static_regex(
                 r#"import\s+(?:type\s+)?(?:\{[^}]+\}|\*\s+as\s+\w+|\w+(?:\s*,\s*\{[^}]+\})?)\s+from\s+['"]([^'"]+)['"]"#,
             )
-            .unwrap()
         });
-        let _ = RE_TS_REQUIRE
-            .get_or_init(|| Regex::new(r#"require\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap());
+        let _ = RE_TS_REQUIRE.get_or_init(|| static_regex(r#"require\(\s*['"]([^'"]+)['"]\s*\)"#));
     }
 
     for file in &files {
@@ -1105,7 +1133,7 @@ fn gather_todos(base: &Path) -> Vec<String> {
         return vec![];
     }
 
-    let clean_re = Regex::new(r"(?i)^(?:\/\/|#|<!--|\/\*)\s*(?:TODO|FIXME|HACK|XXX):?\s*").unwrap();
+    let clean_re = static_regex(r"(?i)^(?:\/\/|#|<!--|\/\*)\s*(?:TODO|FIXME|HACK|XXX):?\s*");
     let mut groups: Vec<(String, Vec<String>)> = vec![];
     for line in matches {
         let mut parts = line.splitn(3, ':');
@@ -1572,6 +1600,22 @@ pub fn format_simple(base: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semgrep_cache_prune_drops_stale_and_untimestamped() {
+        let mut cache = json!({
+            "fresh": {"output": "a", "timestamp": 900_000},
+            "stale": {"output": "b", "timestamp": 100_000},
+            "notime": {"output": "c"},
+        });
+        prune_semgrep_cache(&mut cache, 1_000_000);
+        let keys: Vec<&String> = cache.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            vec!["fresh"],
+            "only entries younger than 7 days survive: {keys:?}"
+        );
+    }
 
     #[test]
     fn redact_url_strips_credentials() {

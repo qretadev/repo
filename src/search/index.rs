@@ -62,7 +62,7 @@ struct Manifest {
     /// Canonical root — keyed the same way as [`index_dir`], so invoking
     /// through a symlinked path doesn't look perpetually stale.
     root: String,
-    files: HashMap<String, u64>, // rel path -> mtime secs
+    files: HashMap<String, u64>, // rel path -> mtime stamp (ns since epoch)
 }
 
 /// Resolve the cache directory for `root`'s index. Deterministic via FNV-1a of
@@ -180,7 +180,7 @@ fn update_incremental(
     diff: &FileDiff,
 ) -> Result<BuildStats> {
     let index = Index::open_in_dir(dir)?;
-    let ((), fields) = make_schema_for(&index.schema());
+    let fields = make_schema_for(&index.schema())?;
     let mut writer = index.writer(50_000_000)?;
 
     for rel in diff.removed.iter().chain(&diff.changed) {
@@ -247,8 +247,16 @@ fn write_manifest(dir: &Path, root: &Path, files: &[(String, u64)]) -> Result<()
 /// Chunk `rel` and add its documents to the writer. Returns the chunk count.
 fn add_file(writer: &mut IndexWriter, fields: &Fields, root: &Path, rel: &str) -> Result<usize> {
     let abs = root.join(rel);
-    let Ok(text) = fs::read_to_string(&abs) else {
-        return Ok(0);
+    let text = match fs::read_to_string(&abs) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            // Non-UTF-8 source: the file stays in the manifest (so the
+            // index reports current) but contributes no chunks. Say so on
+            // stderr instead of silently pretending it was indexed.
+            eprintln!("warning: skipping non-UTF-8 file {rel}");
+            return Ok(0);
+        }
+        Err(_) => return Ok(0), // raced delete between walk and read
     };
     let Some(lang) = discovery::lang_for(&abs) else {
         return Ok(0);
@@ -295,7 +303,7 @@ pub fn search(
     let reader = index.reader()?;
     let searcher = reader.searcher();
 
-    let ((), fields) = make_schema_for(&index.schema());
+    let fields = make_schema_for(&index.schema())?;
     let qp = QueryParser::for_index(&index, vec![fields.tokens]);
     let user = match qp.parse_query(query) {
         Ok(q) => q,
@@ -362,11 +370,6 @@ pub fn search(
             .get_first(fields.end)
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let breadcrumb = d
-            .get_first(fields.breadcrumb)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
         let source = d
             .get_first(fields.source)
             .and_then(|v| v.as_str())
@@ -380,7 +383,6 @@ pub fn search(
             score,
             source,
         });
-        let _ = breadcrumb; // stored for future display; unused in ranking
     }
     Ok(hits)
 }
@@ -443,21 +445,24 @@ fn make_schema() -> (Schema, Fields) {
 }
 
 /// Reconstruct field handles from an existing schema (used at search time when
-/// we open an index rather than create one).
-fn make_schema_for(schema: &Schema) -> ((), Fields) {
-    let get = |name: &str| schema.get_field(name).expect("schema missing field");
-    (
-        (),
-        Fields {
-            path: get("path"),
-            start: get("start"),
-            end: get("end"),
-            lang: get("lang"),
-            breadcrumb: get("breadcrumb"),
-            source: get("source"),
-            tokens: get("tokens"),
-        },
-    )
+/// we open an index rather than create one). A schema missing a field means
+/// the on-disk index is corrupt or from an incompatible version: bail with
+/// a rebuild hint instead of panicking mid-search.
+fn make_schema_for(schema: &Schema) -> Result<Fields> {
+    let get = |name: &str| {
+        schema.get_field(name).with_context(|| {
+            format!("index schema is missing field '{name}' — rebuild with `repo index --force`")
+        })
+    };
+    Ok(Fields {
+        path: get("path")?,
+        start: get("start")?,
+        end: get("end")?,
+        lang: get("lang")?,
+        breadcrumb: get("breadcrumb")?,
+        source: get("source")?,
+        tokens: get("tokens")?,
+    })
 }
 
 // ---------------------------------------------------------------------------

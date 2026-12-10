@@ -155,7 +155,14 @@ pub fn append_event(root: &Path, kind: &str, mut fields: serde_json::Value) {
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let obj = fields.as_object_mut().expect("event body is a JSON object");
+    // Callers pass object bodies; wrap anything else rather than panic
+    // mid-command (telemetry must never crash the operation it trails).
+    if !fields.is_object() {
+        fields = json!({ "value": fields });
+    }
+    let Some(obj) = fields.as_object_mut() else {
+        return;
+    };
     obj.insert("ts".into(), json!(now));
     obj.insert("iso".into(), json!(iso_from_unix(now)));
     obj.insert("kind".into(), json!(kind));

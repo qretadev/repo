@@ -109,6 +109,11 @@ fn with_color_env(expr: Expression) -> Expression {
 }
 
 pub fn run_command(task: &Task, opts: &RunOptions) -> RunResult {
+    // An empty argv (e.g. a blank `cmd:` in repo.yaml) is a failed command,
+    // not a panic: indexing cmd[0] here would crash the whole CLI.
+    if task.cmd.is_empty() {
+        return RunResult::failed(task, "empty command".into(), 0);
+    }
     let start = Instant::now();
     let mut expr = duct::cmd(&task.cmd[0], &task.cmd[1..]).stdin_null();
     if let Some(dir) = &opts.cwd {
@@ -167,4 +172,18 @@ pub fn run_commands(tasks: &[Task], opts: &RunOptions) -> Vec<RunResult> {
         res.report();
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_command_is_a_failure_not_a_panic() {
+        let task = Task::new("empty", &[]);
+        let result = run_command(&task, &RunOptions::default());
+        assert!(!result.success);
+        assert_eq!(result.exit_code, 1);
+        assert!(result.stderr.contains("empty command"), "{}", result.stderr);
+    }
 }

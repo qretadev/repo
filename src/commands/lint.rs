@@ -7,14 +7,12 @@
 //! Security checks (`security: true`: audit/govulncheck/pip-audit) and the
 //! universal security linters (Semgrep/Gitleaks/Trivy) always run regardless.
 
-use std::path::Path;
-
 use clap::Args;
 use colored::Colorize;
 
-use crate::commands::common::{all_ok, cost_filter, opts, run_group, CoreResult, Mode};
+use crate::commands::common::{all_ok, cost_filter, opts, run_group, Mode};
 use crate::detect::{Detector, Kind};
-use crate::run::RunOptions;
+use crate::run::RunResult;
 use crate::Globals;
 
 #[derive(Args)]
@@ -37,34 +35,23 @@ pub fn run(d: &Detector, g: &Globals, args: &LintArgs) -> i32 {
         return 0;
     }
 
-    let r = core(d, g, args, &opts(g));
-    if let Some(e) = &r.error {
-        eprintln!("{}", format!("Error: {e}").red());
-    }
-    r.exit_code
-}
-
-/// Lint orchestration for the CLI.
-pub fn core(d: &Detector, g: &Globals, args: &LintArgs, opts: &RunOptions) -> CoreResult {
+    let opts = opts(g);
+    let opts = &opts;
     let mut detected = d.detect_project_types();
     if let Some(t) = &args.r#type {
         detected.retain(|p| p.id.eq_ignore_ascii_case(t));
         if detected.is_empty() {
-            return CoreResult {
-                exit_code: 1,
-                error: Some(format!("Project type '{t}' not detected")),
-                results: Vec::new(),
-            };
+            eprintln!(
+                "{}",
+                format!("Error: Project type '{t}' not detected").red()
+            );
+            return 1;
         }
     }
 
     if !args.fix && detected.is_empty() {
         println!("{}", "No known project types detected".yellow());
-        return CoreResult {
-            exit_code: 0,
-            error: None,
-            results: Vec::new(),
-        };
+        return 0;
     }
 
     if g.verbose {
@@ -88,7 +75,7 @@ pub fn core(d: &Detector, g: &Globals, args: &LintArgs, opts: &RunOptions) -> Co
     // 0. Native code health (churn × complexity + anti-patterns) — cheap,
     //    report-only deltas that must surface even when the gates behind
     //    them fail, so they run before everything.
-    let health = crate::codehealth::checks(Path::new("."));
+    let health = crate::codehealth::checks(d.root());
     for r in &health {
         r.report();
     }
@@ -103,11 +90,7 @@ pub fn core(d: &Detector, g: &Globals, args: &LintArgs, opts: &RunOptions) -> Co
         let r = run_group(std::slice::from_ref(cmd), opts, &mode);
         if !all_ok(&r) && !args.fix {
             results.extend(r);
-            return CoreResult {
-                exit_code: 1,
-                error: None,
-                results,
-            };
+            return 1;
         }
         results.extend(r);
     }
@@ -122,11 +105,7 @@ pub fn core(d: &Detector, g: &Globals, args: &LintArgs, opts: &RunOptions) -> Co
         let r = run_group(&universal, opts, &mode);
         if !all_ok(&r) && !args.fix {
             results.extend(r);
-            return CoreResult {
-                exit_code: 1,
-                error: None,
-                results,
-            };
+            return 1;
         }
         results.extend(r);
     }
@@ -149,14 +128,68 @@ pub fn core(d: &Detector, g: &Globals, args: &LintArgs, opts: &RunOptions) -> Co
         let r = run_group(&cmds, opts, &mode);
         if !all_ok(&r) && !args.fix {
             results.extend(r);
-            return CoreResult {
-                exit_code: 1,
-                error: None,
-                results,
-            };
+            return 1;
         }
         results.extend(r);
     }
 
-    CoreResult::from_results(results)
+    lint_exit_code(&results)
+}
+
+/// Report-only native health checks (Hotspot/Antipat, spawned as
+/// `builtin <name>`) never fail the lint gate: a non-git directory or a
+/// missing git binary makes Hotspot "fail" as a reporting signal, not a
+/// lint failure. Every other result decides the exit code.
+fn lint_exit_code(results: &[RunResult]) -> i32 {
+    let gating_ok = results
+        .iter()
+        .filter(|r| r.cmd.first().map(String::as_str) != Some("builtin"))
+        .all(|r| r.success);
+    i32::from(!gating_ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(name: &str, success: bool, builtin: bool) -> RunResult {
+        RunResult {
+            name: name.into(),
+            success,
+            exit_code: i32::from(!success),
+            stdout: String::new(),
+            stderr: String::new(),
+            cmd: if builtin {
+                vec!["builtin".into(), name.to_lowercase()]
+            } else {
+                vec!["fake-check".into()]
+            },
+            duration_ms: 0,
+            report: builtin,
+        }
+    }
+
+    #[test]
+    fn health_check_failure_does_not_fail_lint() {
+        let results = vec![
+            result("Hotspot", false, true),
+            result("Clippy", true, false),
+        ];
+        assert_eq!(lint_exit_code(&results), 0);
+    }
+
+    #[test]
+    fn real_linter_failure_fails_lint_even_when_health_passes() {
+        let results = vec![
+            result("Hotspot", true, true),
+            result("Clippy", false, false),
+        ];
+        assert_eq!(lint_exit_code(&results), 1);
+    }
+
+    #[test]
+    fn health_only_results_do_not_fail_lint() {
+        assert_eq!(lint_exit_code(&[result("Antipat", false, true)]), 0);
+        assert_eq!(lint_exit_code(&[]), 0);
+    }
 }

@@ -34,8 +34,10 @@ const EXCLUDE_NAMES: &[&str] = &[
     "__pycache__",
 ];
 
-/// Every indexable source file under `root` as (rel path, mtime secs), sorted
-/// by rel path. Extension-gated by [`lang_for`].
+/// Every indexable source file under `root` as (rel path, mtime stamp),
+/// sorted by rel path. The stamp is mtime in nanoseconds since the epoch:
+/// second granularity cannot see an edit made within the same second as
+/// the indexed write. Extension-gated by [`lang_for`].
 pub fn source_files(root: &Path) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     let mut builder = WalkBuilder::new(root);
@@ -59,7 +61,7 @@ pub fn source_files(root: &Path) -> Vec<(String, u64)> {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         out.push((rel.to_string_lossy().replace('\\', "/"), mtime));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -225,6 +227,37 @@ mod tests {
         assert_eq!(diff.removed, vec!["c.rs".to_string()]);
         assert!(!diff.is_empty());
         assert_eq!(diff.total(), 3);
+    }
+
+    #[test]
+    fn same_second_edits_change_the_stamp() {
+        // Requirement: an edit made within the same wall-clock second as
+        // the indexed write must still invalidate incremental caches.
+        // Second-granularity mtimes cannot see that edit.
+        let tmp = temp_dir("stamp");
+        let file = tmp.join("a.rs");
+        fs::write(&file, "fn a() {}\n").unwrap();
+        let set_mtime = |nanos: u32| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(100, nanos)),
+                )
+                .unwrap();
+        };
+        set_mtime(0);
+        let first = source_files(&tmp);
+        fs::write(&file, "fn b() {}\n").unwrap();
+        set_mtime(500_000_000);
+        let second = source_files(&tmp);
+        fs::remove_dir_all(&tmp).ok();
+        assert_ne!(
+            first, second,
+            "same-second edit with different sub-second mtime must restamp"
+        );
     }
 
     #[test]

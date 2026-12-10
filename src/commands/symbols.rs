@@ -1,8 +1,8 @@
 //! Symbols command — build/refresh the tree-sitter symbol store.
 
-use crate::detect::Detector;
 use crate::symbols;
-use crate::Globals;
+use std::path::Path;
+
 use clap::Args;
 use colored::Colorize;
 
@@ -13,16 +13,8 @@ pub struct SymbolsArgs {
     pub force: bool,
 }
 
-pub fn run(_d: &Detector, _g: &Globals, args: &SymbolsArgs) -> i32 {
-    let root = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
-
-    match symbols::build(&root, args.force) {
+pub fn run(root: &Path, args: &SymbolsArgs) -> i32 {
+    match symbols::build(root, args.force) {
         Ok(stats) => {
             if stats.rebuilt {
                 println!(

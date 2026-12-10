@@ -36,7 +36,7 @@ Examples:
     repo --cost 10 lint           include expensive checks (audit, semgrep, gitleaks)
     repo lint -t rust             one project type only
     repo lint --fix               auto-fix where possible
-    repo fmt --check && repo build --check && repo test    CI gate";
+    repo fmt --check && repo --cost 10 build && repo test    CI gate";
 
 /// Universal CLI for repository operations.
 ///
@@ -93,7 +93,8 @@ enum Cmd {
     /// Format source files across detected project types.
     ///
     /// Applies — or checks, with --check — Prettier, Ruff format/Black, rustfmt,
-    /// gofmt, Spotless. Never fails the exit code; formatting is best-effort.
+    /// gofmt, Spotless. Write mode is best-effort (exit 0); --check exits
+    /// non-zero when a formatter check fails, so it can gate CI.
     Fmt(FmtArgs),
 
     /// Run build commands for detected project types.
@@ -189,28 +190,50 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     };
 
+    // Detector construction is lazy per arm: it validates the CEL config
+    // and shells out to task-runner discovery (mise/just), which
+    // index/search/refs/symbols/eval/metrics don't need — they take the
+    // cheaply resolved root only. Antipat/Mix don't even need the root:
+    // a relative antipat path must mean relative to the invocation cwd.
     let cwd = std::env::current_dir().context("failed to read current directory")?;
-    let detector = Detector::new(cwd)?;
+    let root = detect::find_root(&cwd);
     let globals = Globals {
         verbose: cli.verbose,
         cost: cli.cost,
     };
-
     let code = match command {
-        Cmd::Lint(a) => commands::lint::run(&detector, &globals, &a),
         Cmd::Antipat(a) => commands::antipat::run(&a),
-        Cmd::Fmt(a) => commands::fmt::run(&detector, &globals, &a),
-        Cmd::Build(a) => commands::build::run(&detector, &globals, &a),
-        Cmd::Test(a) => commands::test::run(&detector, &globals, &a),
-        Cmd::Run(a) => commands::run::run(&detector, &globals, &a),
         Cmd::Mix(a) => commands::mix::run(&a),
-        Cmd::Context(a) => commands::context::run(&detector, &globals, &a),
-        Cmd::Index(a) => commands::index::run(&detector, &globals, &a),
-        Cmd::Search(a) => commands::search::run(&detector, &globals, &a),
-        Cmd::Refs(a) => commands::refs::run(&detector, &globals, &a),
-        Cmd::Symbols(a) => commands::symbols::run(&detector, &globals, &a),
-        Cmd::Eval(a) => commands::eval::run(&detector, &globals, &a),
-        Cmd::Metrics(a) => commands::metrics::run(&detector, &globals, &a),
+        Cmd::Index(a) => commands::index::run(&root, &a),
+        Cmd::Search(a) => commands::search::run(&root, &globals, &a),
+        Cmd::Refs(a) => commands::refs::run(&root, &a),
+        Cmd::Symbols(a) => commands::symbols::run(&root, &a),
+        Cmd::Eval(a) => commands::eval::run(&root, &a),
+        Cmd::Metrics(a) => commands::metrics::run(&root, &a),
+        Cmd::Lint(a) => {
+            let d = Detector::new(cwd.clone())?;
+            commands::lint::run(&d, &globals, &a)
+        }
+        Cmd::Fmt(a) => {
+            let d = Detector::new(cwd.clone())?;
+            commands::fmt::run(&d, &globals, &a)
+        }
+        Cmd::Build(a) => {
+            let d = Detector::new(cwd.clone())?;
+            commands::build::run(&d, &globals, &a)
+        }
+        Cmd::Test(a) => {
+            let d = Detector::new(cwd.clone())?;
+            commands::test::run(&d, &globals, &a)
+        }
+        Cmd::Run(a) => {
+            let d = Detector::new(cwd.clone())?;
+            commands::run::run(&d, &globals, &a)
+        }
+        Cmd::Context(a) => {
+            let d = Detector::new(cwd.clone())?;
+            commands::context::run(&d, &globals, &a)
+        }
     };
 
     process::exit(code);

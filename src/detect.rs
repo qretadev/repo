@@ -10,6 +10,7 @@ use anyhow::Context as _;
 use cel_interpreter::{Context, Program, Value};
 use colored::Colorize;
 use indexmap::IndexMap;
+use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -23,6 +24,10 @@ pub struct CommandDef {
     when: Option<Arc<Program>>,
     pub check_cmd: Option<Vec<String>>,
     pub fix_cmd: Option<Vec<String>>,
+    /// `repo test --coverage` template, when the command defines one.
+    pub coverage_cmd: Option<Vec<String>>,
+    /// `repo test --watch` template, when the command defines one.
+    pub watch_cmd: Option<Vec<String>>,
     pub cost: u32,
     /// A security/vulnerability check (audit, govulncheck, …). Always runs even
     /// when a project-defined `lint` task takes over — security is orthogonal
@@ -114,6 +119,7 @@ pub enum Kind {
 // ============ detector ============
 
 pub struct Detector {
+    root: PathBuf,
     projects: Vec<ProjectType>,
     universal: Commands,
     cel: Context<'static>,
@@ -122,13 +128,16 @@ pub struct Detector {
 
 impl Detector {
     pub fn new(cwd: PathBuf) -> anyhow::Result<Self> {
-        std::env::set_current_dir(find_root(&cwd))?;
-
-        let pkg = read_json("package.json");
-        let pm = detect_package_manager().unwrap_or("npm");
-        let task_runners = Arc::new(crate::tasks::TaskRunners::discover(&pkg, pm));
-        let cfg = load_config()?;
-        let mut cel = cel_context(&pkg);
+        // The root is carried explicitly and every file read joins it:
+        // no process-global cwd mutation, so Detector construction is
+        // safe from any thread and relative CLI paths keep meaning
+        // "relative to where the user invoked repo".
+        let root = find_root(&cwd);
+        let pkg = read_json(&root.join("package.json"));
+        let pm = detect_package_manager(&root).unwrap_or("npm");
+        let task_runners = Arc::new(crate::tasks::TaskRunners::discover(&root, &pkg, pm));
+        let cfg = load_config(&root)?;
+        let mut cel = cel_context(&pkg, &root);
 
         // Phase 2 — compile detect exprs, build projects, evaluate detection.
         let mut projects = Vec::with_capacity(cfg.projects.len());
@@ -189,11 +198,19 @@ impl Detector {
         }
 
         Ok(Self {
+            root,
             projects,
             universal,
             cel,
             task_runners,
         })
+    }
+
+    /// Repository root every relative path in this detector resolves
+    /// against (nearest `.git` ancestor of the invocation directory,
+    /// else the invocation directory itself).
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn detect_project_types(&self) -> Vec<&ProjectType> {
@@ -232,6 +249,8 @@ impl Detector {
             when: None,
             check_cmd: None,
             fix_cmd: None,
+            coverage_cmd: None,
+            watch_cmd: None,
             cost: 0,
             security: false,
             report: false,
@@ -331,7 +350,16 @@ pub fn command_for_mode(cmd: &CommandDef, check_mode: bool) -> &[String] {
 
 /// Walk up from `start` to the nearest directory containing `.git`.
 /// Falls back to `start` itself if none found (non-Git projects).
-fn find_root(start: &Path) -> PathBuf {
+/// Compile a constant regex pattern. Callers pass compile-time string
+/// literals only; a panic here means a pattern in this codebase is
+/// invalid, which the tests exercising each parser catch. Centralising
+/// the expect keeps proven-static patterns out of the unwrap noise
+/// antipat reports on user code.
+pub(crate) fn static_regex(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("static regex pattern must compile")
+}
+
+pub(crate) fn find_root(start: &Path) -> PathBuf {
     for dir in start.ancestors() {
         if dir.join(".git").exists() {
             return dir.to_path_buf();
@@ -340,20 +368,20 @@ fn find_root(start: &Path) -> PathBuf {
     start.to_path_buf()
 }
 
-fn read_json(rel: &str) -> Option<serde_json::Value> {
-    fs::read_to_string(rel)
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn detect_package_manager() -> Option<&'static str> {
-    if Path::new("pnpm-lock.yaml").exists() {
+fn detect_package_manager(root: &Path) -> Option<&'static str> {
+    if root.join("pnpm-lock.yaml").exists() {
         Some("pnpm")
-    } else if Path::new("yarn.lock").exists() {
+    } else if root.join("yarn.lock").exists() {
         Some("yarn")
-    } else if Path::new("bun.lockb").exists() {
+    } else if root.join("bun.lockb").exists() {
         Some("bun")
-    } else if Path::new("package-lock.json").exists() {
+    } else if root.join("package-lock.json").exists() {
         Some("npm")
     } else {
         None
@@ -409,6 +437,10 @@ struct CommandRaw {
     #[serde(default)]
     check: Option<String>,
     #[serde(default)]
+    coverage: Option<String>,
+    #[serde(default)]
+    watch: Option<String>,
+    #[serde(default)]
     cost: u32,
     #[serde(default)]
     security: bool,
@@ -453,7 +485,7 @@ struct EntryRaw {
     when: Option<String>,
 }
 
-fn load_config() -> anyhow::Result<RepoConfig> {
+fn load_config(root: &Path) -> anyhow::Result<RepoConfig> {
     let mut configs = Vec::new();
 
     configs.push(parse_yaml(DEFAULTS, "embedded defaults")?);
@@ -465,7 +497,7 @@ fn load_config() -> anyhow::Result<RepoConfig> {
         }
     }
 
-    if let Ok(content) = fs::read_to_string("repo.yaml") {
+    if let Ok(content) = fs::read_to_string(root.join("repo.yaml")) {
         configs.push(parse_yaml(&content, "repo.yaml")?);
     }
 
@@ -543,6 +575,14 @@ fn build_context(raw: &Option<ContextRaw>) -> anyhow::Result<Option<ContextDef>>
     let Some(r) = raw.as_ref() else {
         return Ok(None);
     };
+    // `=`-prefixed stack/runtime strings are CEL programs evaluated
+    // lazily by cel_or_literal; compile-check them at startup so a
+    // syntax error fails Detector construction, not a later context run.
+    for (label, value) in [("context.stack", &r.stack), ("context.runtime", &r.runtime)] {
+        if let Some(expr) = value.as_deref().and_then(|s| s.strip_prefix('=')) {
+            compile_cel(expr, label)?;
+        }
+    }
     let (cli, library) = match &r.arch {
         Some(a) => (
             a.cli
@@ -595,26 +635,96 @@ fn build_cmds(raws: &[CommandRaw], pm: &str) -> anyhow::Result<Vec<CommandDef>> 
 fn build_cmd(raw: &CommandRaw, pm: &str) -> anyhow::Result<CommandDef> {
     Ok(CommandDef {
         name: raw.name.clone(),
-        cmd: sub_pm(&raw.cmd, pm),
+        cmd: sub_pm(&raw.cmd, pm)?,
         when: raw
             .when
             .as_ref()
             .map(|s| compile_cel(s, &raw.name).map(Arc::new))
             .transpose()?,
-        fix_cmd: raw.fix.as_ref().map(|s| sub_pm(s, pm)),
-        check_cmd: raw.check.as_ref().map(|s| sub_pm(s, pm)),
+        fix_cmd: raw.fix.as_ref().map(|s| sub_pm(s, pm)).transpose()?,
+        check_cmd: raw.check.as_ref().map(|s| sub_pm(s, pm)).transpose()?,
+        coverage_cmd: raw.coverage.as_ref().map(|s| sub_pm(s, pm)).transpose()?,
+        watch_cmd: raw.watch.as_ref().map(|s| sub_pm(s, pm)).transpose()?,
         cost: raw.cost,
         security: raw.security,
         report: raw.report,
     })
 }
 
-/// Replace `{pm}` then split on whitespace into argv.
-fn sub_pm(s: &str, pm: &str) -> Vec<String> {
-    s.replace("{pm}", pm)
-        .split_whitespace()
-        .map(String::from)
-        .collect()
+/// Replace `{pm}` then split into argv with shell-word rules (single /
+/// double quotes and backslash escapes), so a configured command can
+/// pass one argument containing spaces: `run "hello world"`.
+fn sub_pm(s: &str, pm: &str) -> anyhow::Result<Vec<String>> {
+    let substituted = s.replace("{pm}", pm);
+    split_shell_words(&substituted).with_context(|| format!("parsing command '{s}'"))
+}
+
+fn split_shell_words(s: &str) -> anyhow::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for n in chars.by_ref() {
+                    if n == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    cur.push(n);
+                }
+                if !closed {
+                    anyhow::bail!("unterminated single quote");
+                }
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(n) = chars.next() {
+                    match n {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            if let Some(e) = chars.next() {
+                                cur.push(e);
+                            }
+                        }
+                        _ => cur.push(n),
+                    }
+                }
+                if !closed {
+                    anyhow::bail!("unterminated double quote");
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                } else {
+                    cur.push('\\');
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            _ => {
+                in_token = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Ok(out)
 }
 
 // ============ CEL helpers ============
@@ -624,7 +734,23 @@ fn compile_cel(expr: &str, label: &str) -> anyhow::Result<Program> {
 }
 
 fn eval_bool(prog: &Program, ctx: &Context) -> bool {
-    matches!(prog.execute(ctx), Ok(Value::Bool(true)))
+    // Startup validation (validate_bool) already rejects expressions
+    // that don't evaluate to bool once; a failure here means the state
+    // changed under a live Detector. Surface it rather than silently
+    // treating the condition as false.
+    match prog.execute(ctx) {
+        Ok(Value::Bool(b)) => b,
+        Ok(v) => {
+            eprintln!(
+                "warning: CEL expression must evaluate to bool, got {v:?}; treating as false"
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("warning: CEL evaluation failed ({e}); treating as false");
+            false
+        }
+    }
 }
 
 /// Evaluate one project's compiled intelligence block against the CEL context.
@@ -672,11 +798,21 @@ fn eval_intel(ctx: &ContextDef, cel: &Context) -> Intelligence {
 /// `runtime: '="Python " + read(".python-version")'`.
 fn cel_or_literal(raw: &str, cel: &Context) -> String {
     if let Some(expr) = raw.strip_prefix('=') {
-        if let Ok(prog) = Program::compile(expr) {
-            if let Ok(Value::String(s)) = prog.execute(cel) {
-                return s.trim().to_string();
-            }
+        // Compile errors are rejected at build_context startup; an
+        // execution failure here warns and yields empty (callers filter
+        // empty stack/runtime values) instead of leaking the raw
+        // "=expression" as if it were the literal value.
+        match Program::compile(expr) {
+            Ok(prog) => match prog.execute(cel) {
+                Ok(Value::String(s)) => return s.trim().to_string(),
+                Ok(v) => {
+                    eprintln!("warning: CEL expression '{expr}' must evaluate to string, got {v:?}")
+                }
+                Err(e) => eprintln!("warning: CEL expression '{expr}' failed: {e}"),
+            },
+            Err(e) => eprintln!("warning: CEL expression '{expr}' does not compile: {e}"),
         }
+        return String::new();
     }
     raw.to_string()
 }
@@ -689,38 +825,37 @@ fn validate_bool(prog: &Program, ctx: &Context, label: &str) -> anyhow::Result<(
     }
 }
 
-/// Build a CEL evaluation context.
-/// CWD was set to the project root by `Detector::new`, so all paths are relative.
-fn cel_context(pkg: &Option<serde_json::Value>) -> Context<'static> {
+/// Build a CEL evaluation context rooted at `root`: every path the host
+/// functions touch resolves under the root, never the process cwd.
+fn cel_context(pkg: &Option<serde_json::Value>, root: &Path) -> Context<'static> {
     let pkg = Arc::new(pkg.clone());
     let mut ctx = Context::default();
 
     // repo_root — available to expressions that need it, but not required.
-    if let Ok(dir) = std::env::current_dir() {
-        let _ = ctx.add_variable("repo_root", dir.to_string_lossy().into_owned());
-    }
+    let _ = ctx.add_variable("repo_root", root.to_string_lossy().into_owned());
 
-    // glob(pattern) — true if any file matches.
+    let glob_root = root.to_path_buf();
     ctx.add_function("glob", move |pattern: Arc<String>| -> bool {
         let p = pattern.as_str();
         if !p.contains('*') && !p.contains('?') && !p.contains('[') {
-            return Path::new(p).exists();
+            return glob_root.join(p).exists();
         }
-        glob::glob(p).is_ok_and(|mut it| it.next().is_some())
+        let full = glob_root.join(p);
+        glob::glob(&full.to_string_lossy()).is_ok_and(|mut it| it.next().is_some())
     });
 
-    // contains(file, needle) — file content includes needle.
+    let contains_root = root.to_path_buf();
     ctx.add_function(
         "contains",
         move |name: Arc<String>, needle: Arc<String>| -> bool {
-            fs::read_to_string(name.as_str()).is_ok_and(|c| c.contains(needle.as_str()))
+            fs::read_to_string(contains_root.join(name.as_str()))
+                .is_ok_and(|c| c.contains(needle.as_str()))
         },
     );
 
-    // read(file) — file contents (or empty string). For CEL value exprs
-    // like runtime: `="Python " + read(".python-version")`.
+    let read_root = root.to_path_buf();
     ctx.add_function("read", move |name: Arc<String>| -> String {
-        fs::read_to_string(name.as_str()).unwrap_or_default()
+        fs::read_to_string(read_root.join(name.as_str())).unwrap_or_default()
     });
 
     // script(name) — package.json defines a script named `name`.
@@ -753,9 +888,8 @@ mod tests {
     #[test]
     fn cel_host_functions() {
         let root = find_root(&cwd());
-        let _ = std::env::set_current_dir(&root);
-        let pkg = read_json("package.json");
-        let ctx = cel_context(&pkg);
+        let pkg = read_json(&root.join("package.json"));
+        let ctx = cel_context(&pkg, &root);
         let eval = |src: &str| -> bool {
             matches!(
                 Program::compile(src).unwrap().execute(&ctx),
@@ -774,8 +908,7 @@ mod tests {
     #[test]
     fn repo_root_available() {
         let root = find_root(&cwd());
-        let _ = std::env::set_current_dir(&root);
-        let ctx = cel_context(&None);
+        let ctx = cel_context(&None, &root);
         let val = Program::compile("repo_root")
             .unwrap()
             .execute(&ctx)
@@ -789,9 +922,19 @@ mod tests {
 
     #[test]
     fn find_root_from_subdir() {
-        let root = find_root(&cwd());
+        // Hermetic: the boundary is a `.git` dir this test creates, not
+        // whatever enclosing repo the test runner happens to sit in
+        // (packaged/archive trees have no `.git` at all).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("repo-findroot-{nanos}"));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
         let subdir = root.join("src/commands");
+        std::fs::create_dir_all(&subdir).unwrap();
         let found = find_root(&subdir);
+        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(found, root, "should walk up to .git boundary");
     }
 
@@ -808,11 +951,34 @@ mod tests {
 
     #[test]
     fn sub_pm_splits_and_substitutes() {
-        assert_eq!(sub_pm("cargo build", "npm"), vec!["cargo", "build"]);
-        assert_eq!(sub_pm("{pm} test", "pnpm"), vec!["pnpm", "test"]);
         assert_eq!(
-            sub_pm("{pm} run build", "yarn"),
+            sub_pm("cargo build", "npm").unwrap(),
+            vec!["cargo", "build"]
+        );
+        assert_eq!(sub_pm("{pm} test", "pnpm").unwrap(), vec!["pnpm", "test"]);
+        assert_eq!(
+            sub_pm("{pm} run build", "yarn").unwrap(),
             vec!["yarn", "run", "build"]
+        );
+    }
+
+    #[test]
+    fn shell_words_keep_quoted_arguments_together() {
+        assert_eq!(
+            sub_pm("run \"hello world\"", "npm").unwrap(),
+            vec!["run", "hello world"]
+        );
+        assert_eq!(
+            sub_pm("echo 'a b' c\\ d", "npm").unwrap(),
+            vec!["echo", "a b", "c d"]
+        );
+        assert_eq!(
+            sub_pm("echo \\\"x\\\"", "npm").unwrap(),
+            vec!["echo", "\"x\""]
+        );
+        assert!(
+            sub_pm("echo \"open", "npm").is_err(),
+            "unterminated quote must error"
         );
     }
 

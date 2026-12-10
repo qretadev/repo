@@ -99,6 +99,7 @@ projects:
       - name: Staticcheck
         cmd: "go run honnef.co/go/tools/cmd/staticcheck@latest ./..."
         when: "glob('go.mod')"
+        cost: 10
     fmt:
       - name: Format
         cmd: gofmt -w .
@@ -110,6 +111,7 @@ projects:
     test:
       - name: Tests
         cmd: go test ./...
+        coverage: go test -cover ./...
         cost: 10
     run:
       - name: Run
@@ -183,6 +185,8 @@ projects:
     test:
       - name: Tests
         cmd: "{pm} test"
+        coverage: "{pm} test -- --coverage"
+        watch: "{pm} test -- --watch"
         when: "script('test')"
         cost: 10
     run:
@@ -244,6 +248,7 @@ projects:
     test:
       - name: Pytest
         cmd: uv run pytest -q
+        coverage: uv run pytest -q --cov
         when: "glob('pyproject.toml') || glob('pytest.ini') || glob('setup.cfg')"
         cost: 10
     run:
@@ -351,7 +356,9 @@ fmt:
   - name: Prettier
     cmd: npx prettier --log-level warn --write .
     check: npx prettier --log-level warn --check .
-    when: *prettier
+    when: >
+      (glob('.prettierrc*') || glob('prettier.config.*'))
+      && !project('nodejs')
   - name: Dprint
     cmd: npx -y dprint fmt
     check: npx -y dprint check

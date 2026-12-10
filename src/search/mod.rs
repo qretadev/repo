@@ -37,7 +37,7 @@ pub struct QueryRequest<'a> {
     pub limit: usize,
     pub lang: Option<&'a str>,
     pub path_filter: Option<&'a str>,
-    /// Marker for the telemetry event: "cli", "mcp", or "eval".
+    /// Marker for the telemetry event: "cli" or "eval".
     pub source: &'a str,
 }
 

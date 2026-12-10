@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
+use crate::detect::static_regex;
 use indexmap::IndexMap;
-use regex::Regex;
 
 use crate::search::index::fnv1a64;
 
@@ -75,6 +75,7 @@ impl Found {
 /// front; gradle is deferred (marker only) and resolved on first need via
 /// [`TaskRunners::gradle`] (disk-cached + memoized in-process).
 pub struct TaskRunners {
+    root: PathBuf,
     npm: Option<(String, IndexMap<String, String>)>,
     deno: Option<IndexMap<String, String>>,
     mise: Option<HashSet<String>>,
@@ -85,16 +86,17 @@ pub struct TaskRunners {
 }
 
 impl TaskRunners {
-    /// Discover runners in the current directory (CWD must already be the
-    /// project root — `Detector::new` arranges this).
-    pub fn discover(pkg: &Option<serde_json::Value>, pm: &str) -> Self {
+    /// Discover runners under `root`. Cheap runners parse eagerly;
+    /// gradle is deferred to first use.
+    pub fn discover(root: &Path, pkg: &Option<serde_json::Value>, pm: &str) -> Self {
         Self {
+            root: root.to_path_buf(),
             npm: npm_scripts(pkg, pm),
-            deno: deno_tasks(),
-            mise: mise_tasks(),
-            just: just_recipes(),
-            make: make_targets(),
-            gradle_marker: gradle_marker(),
+            deno: deno_tasks_in(root),
+            mise: mise_tasks_in(root),
+            just: just_recipes_in(root),
+            make: make_targets_in(root),
+            gradle_marker: gradle_marker_in(root),
             gradle: OnceLock::new(),
         }
     }
@@ -215,7 +217,7 @@ impl TaskRunners {
     fn gradle(&self) -> Option<&HashSet<String>> {
         let cached = self.gradle.get_or_init(|| {
             self.gradle_marker.as_ref()?;
-            gradle_tasks().map(HashSet::from_iter)
+            gradle_tasks(&self.root).map(HashSet::from_iter)
         });
         cached.as_ref()
     }
@@ -241,9 +243,9 @@ fn npm_scripts(
 }
 
 /// `deno.json`/`deno.jsonc` `tasks`. `.jsonc` gets a naive `//` comment strip.
-fn deno_tasks() -> Option<IndexMap<String, String>> {
-    let (raw, _is_jsonc) =
-        read_strip_comments("deno.json").or_else(|| read_strip_comments("deno.jsonc"))?;
+fn deno_tasks_in(dir: &Path) -> Option<IndexMap<String, String>> {
+    let (raw, _is_jsonc) = read_strip_comments(&dir.join("deno.json"))
+        .or_else(|| read_strip_comments(&dir.join("deno.jsonc")))?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let tasks = v.get("tasks")?.as_object()?;
     let map: IndexMap<String, String> = tasks
@@ -258,9 +260,9 @@ fn deno_tasks() -> Option<IndexMap<String, String>> {
 }
 
 /// `(content, is_jsonc)` if the file exists.
-fn read_strip_comments(path: &str) -> Option<(String, bool)> {
+fn read_strip_comments(path: &Path) -> Option<(String, bool)> {
     let raw = fs::read_to_string(path).ok()?;
-    let is_jsonc = path.ends_with(".jsonc");
+    let is_jsonc = path.extension().is_some_and(|e| e == "jsonc");
     if is_jsonc {
         // Strip `//` line comments and `/* */` blocks — sufficient for deno.jsonc.
         let stripped = strip_jsonc(&raw);
@@ -270,21 +272,66 @@ fn read_strip_comments(path: &str) -> Option<(String, bool)> {
     }
 }
 
+/// Strip `//` and `/* */` comments outside string literals. A regex
+/// replace cannot tell `//` inside a quoted URL from a real comment, so
+/// this is a small state walk: in-string text (with `\\` escapes) passes
+/// through verbatim, block comments collapse to one space, line comments
+/// keep their terminating newline.
 fn strip_jsonc(src: &str) -> String {
-    let block_re = Regex::new(r"/\*[\s\S]*?\*/").unwrap();
-    let line_re = Regex::new(r"//[^\n]*").unwrap();
-    let no_blocks = block_re.replace_all(src, "");
-    line_re.replace_all(&no_blocks, "").into_owned()
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                    if n == '\n' {
+                        out.push('\n');
+                    }
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// mise tasks from config `[tasks.<name>]` tables plus executable file tasks.
 /// Prefer `mise tasks --local --name-only` (authoritative: handles quoting,
 /// `test:group` naming, hidden filtering, parent-dir merging) when the binary
 /// is on PATH; otherwise parse the config + task files directly.
-fn mise_tasks() -> Option<HashSet<String>> {
-    mise_tasks_in(Path::new("."))
-}
-
 fn mise_tasks_in(dir: &Path) -> Option<HashSet<String>> {
     if which::which("mise").is_ok() {
         if let Ok(out) = duct::cmd("mise", ["tasks", "--local", "--name-only"])
@@ -373,7 +420,7 @@ fn parse_mise_configs(dir: &Path) -> Option<HashSet<String>> {
 /// their dots and spaces (`[tasks."my task"]`). Commented lines can't match
 /// (the regex anchors on `[`), and bare `[tasks]` yields no name.
 fn parse_mise_toml(raw: &str) -> HashSet<String> {
-    let re = Regex::new(r"(?m)^\s*\[tasks\.([^\]]*)\]").unwrap();
+    let re = static_regex(r"(?m)^\s*\[tasks\.([^\]]*)\]");
     let mut set = HashSet::new();
     for caps in re.captures_iter(raw) {
         if let Some(name) = mise_task_header_name(caps.get(1).unwrap().as_str()) {
@@ -483,10 +530,6 @@ fn mise_file_task_name(rel: &Path) -> Option<String> {
 
 /// justfile recipes. Prefer `just --summary` (authoritative) when the binary is
 /// on PATH; otherwise parse the file text for `^name:` recipe headers.
-fn just_recipes() -> Option<HashSet<String>> {
-    just_recipes_in(Path::new("."))
-}
-
 fn just_recipes_in(dir: &Path) -> Option<HashSet<String>> {
     let path = just_file_in(dir)?;
     if which::which("just").is_ok() {
@@ -524,7 +567,7 @@ fn parse_justfile(path: &Path) -> Option<HashSet<String>> {
     // First identifier token of a column-0 line that has a `:` (but not `:=`).
     // The regex crate has no lookahead, so the `:=`/`@`/indent handling is plain
     // line iteration. `@name` (quiet recipe) is handled by stripping the `@`.
-    let re = Regex::new(r"^([a-zA-Z_][\w-]*)").unwrap();
+    let re = static_regex(r"^([a-zA-Z_][\w-]*)");
     let mut set: HashSet<String> = HashSet::new();
     for line in raw.lines() {
         let line = line.strip_prefix('@').unwrap_or(line);
@@ -552,10 +595,6 @@ fn parse_justfile(path: &Path) -> Option<HashSet<String>> {
 
 /// make targets from Makefile/makefile/GNUmakefile. Skips `.PHONY`, pattern
 /// rules (`%:`), and `:=` assignments.
-fn make_targets() -> Option<HashSet<String>> {
-    make_targets_in(Path::new("."))
-}
-
 fn make_targets_in(dir: &Path) -> Option<HashSet<String>> {
     let path = ["Makefile", "makefile", "GNUmakefile"]
         .iter()
@@ -564,7 +603,7 @@ fn make_targets_in(dir: &Path) -> Option<HashSet<String>> {
     let raw = fs::read_to_string(&path).ok()?;
     // `name:` at column 0. `:=` assignments are excluded post-match (the regex
     // crate has no lookahead, so we inspect the char after the colon).
-    let re = Regex::new(r"^([a-zA-Z0-9_][a-zA-Z0-9_.\-]*)\s*:").unwrap();
+    let re = static_regex(r"^([a-zA-Z0-9_][a-zA-Z0-9_.\-]*)\s*:");
     let mut set: HashSet<String> = HashSet::new();
     for line in raw.lines() {
         if line.starts_with(char::is_whitespace) {
@@ -590,11 +629,11 @@ fn make_targets_in(dir: &Path) -> Option<HashSet<String>> {
     }
 }
 
-/// Path to the gradle build file, if this is a gradle project.
-fn gradle_marker() -> Option<PathBuf> {
+/// Path to the gradle build file under `dir`, if this is a gradle project.
+fn gradle_marker_in(dir: &Path) -> Option<PathBuf> {
     ["build.gradle.kts", "build.gradle"]
         .iter()
-        .map(PathBuf::from)
+        .map(|n| dir.join(n))
         .find(|p| p.exists())
 }
 
@@ -610,11 +649,10 @@ struct GradleCache {
 /// Run `./gradlew tasks --all` (or `gradle …`), parse task names. Cached to
 /// `~/.cache/repo/gradle/<fnv1a(root)>.json`, keyed by the marker+settings
 /// mtime signature so an edit invalidates it.
-fn gradle_tasks() -> Option<Vec<String>> {
-    let root = std::env::current_dir().ok()?;
-    let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+fn gradle_tasks(root: &Path) -> Option<Vec<String>> {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let key = fnv1a64(&canon.to_string_lossy());
-    let signature = gradle_signature();
+    let signature = gradle_signature(root);
 
     let cache_base = cache_dir()?.join("gradle");
     let cache_file = cache_base.join(format!("{key:016x}.json"));
@@ -629,15 +667,22 @@ fn gradle_tasks() -> Option<Vec<String>> {
     }
 
     // Miss — invoke gradle.
-    let (exe, args): (&str, Vec<&str>) = if Path::new("./gradlew").exists() {
-        ("./gradlew", vec!["tasks", "--all", "--console=plain"])
+    let (exe, args): (String, Vec<&str>) = if root.join("gradlew").exists() {
+        (
+            "./gradlew".to_string(),
+            vec!["tasks", "--all", "--console=plain"],
+        )
     } else if which::which("gradle").is_ok() {
-        ("gradle", vec!["tasks", "--all", "--console=plain"])
+        (
+            "gradle".to_string(),
+            vec!["tasks", "--all", "--console=plain"],
+        )
     } else {
         return None;
     };
 
-    let out = duct::cmd(exe, &args)
+    let out = duct::cmd(&exe, &args)
+        .dir(root)
         .stdout_capture()
         .stderr_capture()
         .stdin_null()
@@ -664,30 +709,36 @@ fn gradle_tasks() -> Option<Vec<String>> {
     Some(tasks)
 }
 
-/// mtime signature (sum of UNIX secs) of `build.gradle(.kts)` + `settings.gradle*`.
-fn gradle_signature() -> u64 {
+/// Cache signature over `build.gradle(.kts)` + `settings.gradle*`:
+/// path, mtime (ns), and size of each present file, FNV-hashed. A sum of
+/// whole-second mtimes cannot see a same-second edit (or two files
+/// swapping mtimes) and serves stale task lists.
+fn gradle_signature(root: &Path) -> u64 {
     let files = [
         "build.gradle",
         "build.gradle.kts",
         "settings.gradle",
         "settings.gradle.kts",
     ];
-    files.iter().filter_map(|f| mtime_secs(Path::new(f))).sum()
-}
-
-fn mtime_secs(p: &Path) -> Option<u64> {
-    let meta = fs::metadata(p).ok()?;
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+    let mut material = String::new();
+    for f in files {
+        if let Ok(meta) = fs::metadata(root.join(f)) {
+            let nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            material.push_str(&format!("{f}:{nanos}:{};", meta.len()));
+        }
+    }
+    fnv1a64(&material)
 }
 
 /// Parse `gradle tasks --all` output: `name - description` or bare `name` lines,
 /// skipping section headers (multi-word) and `---` separators.
 fn parse_gradle_tasks(text: &str) -> Vec<String> {
-    let name_re = Regex::new(r"^([a-zA-Z][\w-]*)$").unwrap();
-    let desc_re = Regex::new(r"^([a-zA-Z][\w-]*)\s+-\s+").unwrap();
+    let name_re = static_regex(r"^([a-zA-Z][\w-]*)$");
+    let desc_re = static_regex(r"^([a-zA-Z][\w-]*)\s+-\s+");
     let mut out = Vec::new();
     for line in text.lines() {
         let t = line.trim();
@@ -729,6 +780,7 @@ impl TaskRunners {
         make: Option<HashSet<String>>,
     ) -> Self {
         Self {
+            root: PathBuf::from("."),
             npm,
             deno,
             mise,
@@ -750,6 +802,19 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         ("npm".to_string(), m)
+    }
+
+    #[test]
+    fn strip_jsonc_preserves_comment_markers_inside_strings() {
+        // Requirement: deno.jsonc task values are arbitrary shell strings;
+        // "//" or "/*" inside a quoted value is data, not a comment, and
+        // stripping it corrupts the JSON (unterminated string).
+        let src = "{\"tasks\":{\"dev\":\"curl https://example.com/a // kept\"}} // trailing comment\n/* block */";
+        let out = strip_jsonc(src);
+        assert!(out.contains("https://example.com/a // kept"), "{out}");
+        assert!(!out.contains("trailing comment"), "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("stripped jsonc must parse");
+        assert_eq!(v["tasks"]["dev"], "curl https://example.com/a // kept");
     }
 
     #[test]

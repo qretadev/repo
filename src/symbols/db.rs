@@ -187,12 +187,18 @@ impl Store {
     }
 
     /// Files that import a target whose path ends with `target` (suffix match,
-    /// so `repo::db::Store` matches `crate::repo::db::Store`).
+    /// so `repo::db::Store` matches `crate::repo::db::Store`). The LIKE
+    /// pattern escapes `\\`, `%`, and `_` in `target` so they match
+    /// literally instead of as wildcards.
     pub fn importers(&self, target: &str) -> Result<Vec<String>> {
-        let like = format!("%{target}");
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT source_file FROM imports WHERE target = ?1 OR target LIKE ?2 ORDER BY source_file")?;
+        let escaped = target
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{escaped}");
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT source_file FROM imports WHERE target = ?1 OR target LIKE ?2 ESCAPE '\\' ORDER BY source_file",
+        )?;
         let rows = stmt.query_map(params![target, like], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
@@ -249,7 +255,14 @@ fn meta_is_current(conn: &Connection, root: &Path) -> bool {
     let Ok(root_stored) = query_meta(conn, "root") else {
         return false;
     };
-    root_stored.as_deref() == Some(root.to_string_lossy()).as_deref()
+    root_stored.as_deref() == Some(canonical_string(root)).as_deref()
+}
+
+fn canonical_string(root: &Path) -> String {
+    fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn query_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -280,7 +293,7 @@ fn write_meta(conn: &Connection, root: &Path) -> Result<()> {
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?1)",
-        params![root.to_string_lossy()],
+        params![canonical_string(root)],
     )?;
     Ok(())
 }
@@ -334,6 +347,50 @@ mod tests {
         assert_eq!(importers, vec!["a.rs".to_string()]);
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn store_built_via_symlink_is_not_stale_via_real_path() {
+        // The cache is keyed by canonical root, so building through a
+        // symlinked path must not look perpetually stale via the real path.
+        let real = tmp_root();
+        std::fs::write(real.join("a.rs"), "fn one() {}\n").unwrap();
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let link = std::env::temp_dir().join(format!("repo-sym-link-{n}"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (defs, imports, tracked) = extract_repo(&link);
+        let mut store = Store::open(&link).unwrap();
+        store.replace_all(&defs, &imports, &tracked, &link).unwrap();
+        drop(store);
+        assert!(
+            !is_stale(&real),
+            "store built via symlink must be current via real path"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
+    #[test]
+    fn importers_underscore_is_literal_not_wildcard() {
+        // LIKE "_" matches any single char; an import target containing
+        // "_" must match literally, not as a pattern.
+        let root = tmp_root();
+        std::fs::write(root.join("a.rs"), "use std::x_bar;\n").unwrap();
+        std::fs::write(root.join("b.rs"), "use std::xXbar;\n").unwrap();
+        let (defs, imports, tracked) = extract_repo(&root);
+        let mut store = Store::open(&root).unwrap();
+        store.replace_all(&defs, &imports, &tracked, &root).unwrap();
+        let found = store.importers("x_bar").unwrap();
+        assert_eq!(
+            found,
+            vec!["a.rs".to_string()],
+            "only the literal x_bar importer"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

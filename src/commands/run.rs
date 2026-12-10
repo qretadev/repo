@@ -9,7 +9,7 @@
 use clap::Args;
 use colored::Colorize;
 
-use crate::commands::common::live;
+use crate::commands::common::{all_ok, live};
 use crate::detect::{Detector, Kind};
 use crate::run::{run_commands, RunOptions, Task};
 use crate::Globals;
@@ -67,6 +67,6 @@ pub fn run(d: &Detector, _g: &Globals, args: &RunArgs) -> i32 {
         verbose: true,
         ..Default::default()
     };
-    run_commands(std::slice::from_ref(&task), &opts);
-    0
+    let results = run_commands(std::slice::from_ref(&task), &opts);
+    i32::from(!all_ok(&results))
 }

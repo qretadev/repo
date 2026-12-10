@@ -14,7 +14,7 @@ multiple programming languages, with auto-detection.
 
 ```bash
 repo lint              # check light linters
-repo --full lint       # all linters (including heavy ones)
+repo --cost 10 lint    # all linters (including heavy ones)
 repo lint --fix        # auto-fix where available
 repo lint --list       # list detected linters without running
 repo lint -t rust      # only a specific project type
@@ -22,8 +22,8 @@ repo lint -t rust      # only a specific project type
 repo fmt               # apply formatting
 repo fmt --check       # check only (CI)
 
-repo build             # build all detected projects
-repo build --check     # faster checks (cosmetic header only)
+repo build             # build all detected projects (full builds are cost 10;
+                       #   use --cost 10 to include them)
 
 repo test              # run all tests (always "full" mode)
 repo test --coverage   # with coverage (if supported)
@@ -68,14 +68,15 @@ only a query hash). Logs rotate at 10 MB.
 
 ## Global options
 
-- `--full`: run all commands, including heavy ones (> 5s).
+- `--cost N`: run commands with cost ≤ N (default 0 = lightweight only;
+  10 includes heavy checks such as audits and Semgrep).
 - `-v, --verbose`: show detailed output (headers, live command output).
 
 ## Supported project types
 
 | Type    | Detection files                      | Linters             | Formatters             |
 | ------- | ------------------------------------ | ------------------- | ---------------------- |
-| Node.js | `package.json`                       | ESLint, TypeScript  | Prettier, ESLint --fix |
+| Node.js | `package.json`                       | Oxlint/ESLint, TypeScript | Oxfmt, Prettier, ESLint --fix |
 | Python  | `pyproject.toml`, `requirements.txt` | Ruff, Pylint        | Ruff format, Black     |
 | Rust    | `Cargo.toml`                         | Clippy              | rustfmt                |
 | Go      | `go.mod`                             | go vet, staticcheck | gofmt                  |

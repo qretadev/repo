@@ -4,9 +4,9 @@ use clap::Args;
 use colored::Colorize;
 use serde_json::json;
 
-use crate::detect::Detector;
 use crate::search;
 use crate::Globals;
+use std::path::Path;
 
 #[derive(Args)]
 pub struct SearchArgs {
@@ -34,27 +34,19 @@ pub struct SearchArgs {
     pub json: bool,
 }
 
-pub fn run(_detector: &Detector, globals: &Globals, args: &SearchArgs) -> i32 {
-    let root = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
-
+pub fn run(root: &Path, globals: &Globals, args: &SearchArgs) -> i32 {
     // Ensure the BM25 index exists (build is a no-op when current; a stale
     // manifest refreshes incrementally instead of rebuilding from scratch).
-    if search::index::is_stale(&root) || !index_exists(&root) {
+    if search::index::is_stale(root) || !index_exists(root) {
         eprintln!("{}", "Updating index…".cyan());
-        if let Err(e) = search::index::build(&root, false) {
+        if let Err(e) = search::index::build(root, false) {
             eprintln!("{}", format!("Error: {e}").red());
             return 1;
         }
     }
 
     let outcome = match search::run_query(search::QueryRequest {
-        root: &root,
+        root,
         query: &args.query,
         limit: args.limit,
         lang: args.lang.as_deref(),

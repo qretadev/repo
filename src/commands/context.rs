@@ -73,15 +73,9 @@ pub struct ContextArgs {
 }
 
 pub fn run(d: &Detector, _g: &Globals, args: &ContextArgs) -> i32 {
-    let base = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
+    let base = d.root();
 
-    let output = match compute(d, &base, args) {
+    let output = match compute(d, base, args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{}", format!("Error: {e}").red());
@@ -136,6 +130,16 @@ pub(crate) fn compute(
         return Ok(out);
     }
 
+    // JSON output is the simple structured snapshot; gathering the full
+    // markdown first (semgrep/audit included) and discarding it wastes
+    // the expensive gatherers' work.
+    if args.json {
+        return Ok(
+            serde_json::to_string_pretty(&context::gather_repo_context_json(base))
+                .unwrap_or_default(),
+        );
+    }
+
     let opts = context::ContextOptions {
         stats: args.stats || args.full,
         analysis: args.analysis || args.full,
@@ -150,10 +154,7 @@ pub(crate) fn compute(
     };
 
     let mut out = context::gather(d, base, &opts)?;
-    if args.json {
-        out = serde_json::to_string_pretty(&context::gather_repo_context_json(base))
-            .unwrap_or_default();
-    } else if args.tree {
+    if args.tree {
         out.push_str("\n\n## File Tree\n\n```\n");
         out.push_str(&context::generate_tree(base, 3));
         out.push_str("\n```\n");

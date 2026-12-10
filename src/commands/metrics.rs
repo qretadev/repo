@@ -7,9 +7,7 @@ use clap::Args;
 use colored::Colorize;
 use std::path::Path;
 
-use crate::detect::Detector;
 use crate::observe::{self, Summary};
-use crate::Globals;
 
 #[derive(Args)]
 pub struct MetricsArgs {
@@ -21,22 +19,14 @@ pub struct MetricsArgs {
     pub tail: Option<usize>,
 }
 
-pub fn run(_d: &Detector, _g: &Globals, args: &MetricsArgs) -> i32 {
-    let root = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
-
-    let events = observe::read_events(&root);
+pub fn run(root: &Path, args: &MetricsArgs) -> i32 {
+    let events = observe::read_events(root);
     if events.is_empty() {
         println!(
             "{}",
             "No telemetry recorded yet for this repository — run some searches first.".yellow()
         );
-        if let Some(path) = observe::events_path(&root) {
+        if let Some(path) = observe::events_path(root) {
             println!("{}", format!("Log: {}", path.display()).bright_black());
         }
         return 0;
@@ -57,7 +47,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &MetricsArgs) -> i32 {
         );
         return 0;
     }
-    print_summary(&root, &summary);
+    print_summary(root, &summary);
     0
 }
 
@@ -170,8 +160,9 @@ fn print_shortcoming(title: &str, s: &Summary, pick: impl Fn(&observe::ModeStats
     }
 }
 
-/// Milliseconds → compact human duration ("8ms", "1.4s").
-fn fmt_ms(ms: u64) -> String {
+/// Milliseconds → compact human duration ("8ms", "1.4s"). Shared by
+/// `repo metrics` and `repo eval` reporting.
+pub(crate) fn fmt_ms(ms: u64) -> String {
     if ms >= 10_000 {
         format!("{:.1}s", ms as f64 / 1000.0)
     } else {

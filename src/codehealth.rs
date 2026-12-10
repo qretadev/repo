@@ -150,72 +150,36 @@ fn ignore(pattern: &'static str) -> &'static Regex {
                     )
                     .unwrap(),
                 ),
-                (
-                    "antipat",
-                    Regex::new(
-                        r"(^|/)(target|node_modules|dist|vendor|\.git|\.next|coverage|tests?|benches?|examples?|__tests__|testdata)(/|$)|(Cargo\.lock|package-lock\.json|\.min\.(js|css)$)",
-                    )
-                    .unwrap(),
-                ),
             ])
         })
         .get(pattern)
         .unwrap()
 }
 
-/// Prune rule for the directory walker: true = keep.
-fn keep_dir(which: &str, name: &str) -> bool {
-    // Both engines prune tool/build dirs; antipat also skips test trees —
-    // findings inside tests are noise the lint floor already owns.
-    let pruned: &[&str] = if which == "antipat" {
-        &[
-            "target",
-            "node_modules",
-            "dist",
-            "vendor",
-            ".git",
-            ".next",
-            "coverage",
-            "tests",
-            "test",
-            "benches",
-            "bench",
-            "examples",
-            "example",
-            "__tests__",
-            "testdata",
-        ]
-    } else {
-        &[
-            "target",
-            "node_modules",
-            "dist",
-            "vendor",
-            ".git",
-            "coverage",
-            ".next",
-            "build",
-        ]
-    };
-    !pruned.contains(&name)
-}
+/// Directories antipat never descends into: build/vendor trees, plus
+/// test trees (findings inside tests are noise the lint floor owns;
+/// inline #[cfg(test)] modules are excluded separately in the scanner).
+const ANTIPAT_PRUNE_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "dist",
+    "vendor",
+    ".git",
+    ".next",
+    "coverage",
+    "tests",
+    "test",
+    "benches",
+    "bench",
+    "examples",
+    "example",
+    "__tests__",
+    "testdata",
+];
 
-fn walk(dir: &Path, which: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            if keep_dir(which, &entry.file_name().to_string_lossy()) {
-                walk(&p, which, out);
-            }
-        } else if ft.is_file() {
-            out.push(p);
-        }
-    }
-}
+/// Files larger than this are not read by the scanner (same cap as the
+/// search-index discovery walker).
+const MAX_SCAN_BYTES: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // state — ~/.cache/repo/codehealth/<repo-key>.json, machine-local cache
@@ -266,38 +230,13 @@ fn save_state(root: &Path, st: &HealthState) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(json) = serde_json::to_string(st) {
-        let _ = std::fs::write(p, json);
+        // Write-then-rename: concurrent scans (e.g. parallel lint runs)
+        // must never leave a truncated state file behind.
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
     }
-}
-
-fn now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    // UTC timestamp, no chrono: seconds → ISO 8601 by hand.
-    let days = secs / 86400;
-    let (y, m, d) = civil_from_days(days as i64);
-    let rem = secs % 86400;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
-/// Howard Hinnant's civil-from-days algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +347,7 @@ fn hotspot(root: &Path) -> (String, bool, String) {
     }
 
     st.hotspot = Some(HotspotState {
-        at: now(),
+        at: crate::observe::now_iso(),
         files: rows.iter().map(|(p, .., s)| (p.clone(), *s)).collect(),
     });
     save_state(root, &st);
@@ -436,15 +375,110 @@ pub struct AntipatFinding {
     pub hits: Vec<AntipatHit>,
 }
 
-fn fingerprint(lang: &str, rule: &str, file: &str, line: usize) -> String {
-    format!("{lang}:{rule}:{file}:{line}")
+/// Identity of one hit across runs: rule + file + line text (trimmed,
+/// capped), NOT the line number — inserting a blank line at the top of
+/// a file must not reclassify every finding below it as new.
+fn fingerprint(lang: &str, rule: &str, file: &str, text: &str) -> String {
+    let text: String = text.trim().chars().take(200).collect();
+    format!("{lang}:{rule}:{file}:{text}")
+}
+
+/// 1-indexed lines inside a Rust `#[cfg(test)] mod ... { ... }` block.
+///
+/// Inline test modules are tests, not production source: antipat's
+/// directory walk already prunes `tests/` trees, and these line ranges
+/// give inline modules the same treatment. Brace counting is a line
+/// heuristic (braces inside string literals and `//` comments are
+/// ignored); an unterminated block skips to EOF, which only happens in
+/// invalid Rust.
+fn cfg_test_lines(text: &str) -> HashSet<usize> {
+    let mut skipped = HashSet::new();
+    let mut depth: Option<i32> = None;
+    let mut pending_cfg = false;
+    for (i, line) in text.lines().enumerate() {
+        let lineno = i + 1;
+        if let Some(d) = depth {
+            skipped.insert(lineno);
+            depth = Some(d + brace_delta(line));
+            if depth == Some(0) {
+                depth = None;
+            }
+            continue;
+        }
+        if pending_cfg {
+            let t = line.trim_start();
+            if t.starts_with("mod ") && t.contains('{') {
+                let d = brace_delta(line);
+                if d > 0 {
+                    skipped.insert(lineno);
+                    depth = Some(d);
+                    pending_cfg = false;
+                    continue;
+                }
+            } else if !(t.is_empty() || t.starts_with("#[")) {
+                pending_cfg = false;
+            }
+        }
+        if line.contains("#[cfg(test)]") {
+            pending_cfg = true;
+        }
+    }
+    skipped
+}
+
+/// Net `{` minus `}` on a line, ignoring string literals and `//`
+/// comments (the two places braces routinely appear as text).
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '/' if chars.peek() == Some(&'/') => break,
+            '{' => delta += 1,
+            '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
 }
 
 /// Scan a tree and return (findings, all fingerprints). `lang_filter` keeps
 /// only one language when set (the retired Python tool's --lang flag).
 fn scan_antipat(root: &Path, lang_filter: Option<&str>) -> (Vec<AntipatFinding>, BTreeSet<String>) {
+    // Same walker discipline as search/symbol discovery: ignore rules,
+    // hidden entries, and the size cap apply; test trees are pruned here.
     let mut files = Vec::new();
-    walk(root, "antipat", &mut files);
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            if !entry.file_type().is_some_and(|t| t.is_dir()) {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !ANTIPAT_PRUNE_DIRS.contains(&name.as_ref())
+        });
+    for entry in builder.build().flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() && meta.len() <= MAX_SCAN_BYTES {
+            files.push(entry.into_path());
+        }
+    }
+    files.sort();
 
     // Key by (lang, rule) so each rule yields one finding with all its hits.
     let mut grouped: indexmap::IndexMap<(String, String), (String, Vec<AntipatHit>)> =
@@ -469,17 +503,23 @@ fn scan_antipat(root: &Path, lang_filter: Option<&str>) -> (Vec<AntipatFinding>,
             .unwrap_or(p)
             .to_string_lossy()
             .into_owned();
+        let skip_lines = cfg_test_lines(&text);
         for (l, rule, sev, pattern) in PACKS.iter().filter(|(lg, ..)| lg == lang) {
-            let (_sev, hits) = grouped
-                .entry((l.to_string(), rule.to_string()))
-                .or_insert_with(|| (sev.to_string(), Vec::new()));
             for (i, line) in text.lines().enumerate() {
+                if skip_lines.contains(&(i + 1)) {
+                    continue;
+                }
                 if rx(pattern).is_match(line) {
-                    all_fps.insert(fingerprint(l, rule, &rel, i + 1));
+                    // Create the group only on a hit: a rule with zero hits
+                    // is not a finding and must not appear in output/JSON.
+                    let (_sev, hits) = grouped
+                        .entry((l.to_string(), rule.to_string()))
+                        .or_insert_with(|| (sev.to_string(), Vec::new()));
+                    all_fps.insert(fingerprint(l, rule, &rel, line));
                     hits.push(AntipatHit {
                         file: rel.clone(),
                         line: i + 1,
-                        text: line.trim().chars().take(120).collect(),
+                        text: line.trim().chars().take(200).collect(),
                     });
                 }
             }
@@ -517,11 +557,12 @@ fn render_antipat(
         new_total += f
             .hits
             .iter()
-            .filter(|h| !prev.contains(&fingerprint(&f.lang, &f.rule, &h.file, h.line)))
+            .filter(|h| !prev.contains(&fingerprint(&f.lang, &f.rule, &h.file, &h.text)))
             .count();
         out.push_str(&format!("{}/{}: {}\n", f.lang, f.rule, f.hits.len()));
         for h in f.hits.iter().take(top) {
-            out.push_str(&format!("  {}:{}  {}\n", h.file, h.line, h.text));
+            let shown: String = h.text.chars().take(120).collect();
+            out.push_str(&format!("  {}:{}  {}\n", h.file, h.line, shown));
         }
     }
     if total == 0 {
@@ -537,7 +578,7 @@ fn render_antipat(
 fn record_antipat_state(root: &Path, all_fps: BTreeSet<String>) {
     let mut st = load_state(root);
     st.antipat = Some(AntipatState {
-        at: now(),
+        at: crate::observe::now_iso(),
         fingerprints: all_fps,
     });
     save_state(root, &st);
@@ -626,20 +667,105 @@ mod tests {
     }
 
     #[test]
+    fn fingerprints_survive_line_shifts() {
+        // Inserting lines above a hit moves its line number; the hit is
+        // the same finding, not a new one. Fingerprints key on line
+        // text for exactly this reason.
+        let dir = std::env::temp_dir().join(format!("repo-antipat-shift-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn a() { x.unwrap(); }\n").unwrap();
+        let (_, first) = scan_antipat(&dir, None);
+        std::fs::write(dir.join("a.rs"), "\n\n\nfn a() { x.unwrap(); }\n").unwrap();
+        let (findings, _) = scan_antipat(&dir, None);
+        let prev: HashSet<String> = first.into_iter().collect();
+        let out = render_antipat(&findings, &prev, &dir, 3, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.contains("0 new / 1 total"),
+            "shifted hit must not count as new: {out}"
+        );
+    }
+
+    #[test]
+    fn scan_respects_gitignore() {
+        // Generated, gitignored sources must not flood antipat: the scan
+        // follows the same ignore rules as the search/symbol walkers.
+        let dir =
+            std::env::temp_dir().join(format!("repo-antipat-gitignore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "generated.rs\n").unwrap();
+        std::fs::write(dir.join("generated.rs"), "fn g() { x.unwrap(); }\n").unwrap();
+        std::fs::write(dir.join("a.rs"), "fn real() { y.unwrap(); }\n").unwrap();
+        let (findings, _) = scan_antipat(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: Vec<&str> = findings
+            .iter()
+            .flat_map(|f| f.hits.iter().map(|h| h.file.as_str()))
+            .collect();
+        assert!(
+            files.iter().all(|f| *f == "a.rs"),
+            "gitignored file must not be scanned: {files:?}"
+        );
+        assert!(!files.is_empty(), "tracked file must still be scanned");
+    }
+
+    #[test]
     fn ignore_rules_prune() {
         assert!(ignore("hotspot").is_match("target/debug/x.rs"));
         assert!(ignore("hotspot").is_match("Cargo.lock"));
         assert!(!ignore("hotspot").is_match("src/main.rs"));
-        // antipat skips tests; hotspot counts them (churn truth).
-        assert!(ignore("antipat").is_match("tests/registry.rs"));
+        // Hotspot counts test files (churn truth); antipat excludes test
+        // trees in its walker filter instead (ANTIPAT_PRUNE_DIRS).
         assert!(!ignore("hotspot").is_match("tests/registry.rs"));
     }
 
     #[test]
-    fn civil_dates_match_epoch_reference() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(19723), (2024, 1, 1)); // 2024-01-01
-        assert_eq!(civil_from_days(20725), (2026, 9, 29));
+    fn scan_omits_rules_with_no_hits() {
+        // A rule with zero hits is not a finding: scanning a clean file
+        // must yield no findings at all, not one empty entry per pack.
+        let dir = std::env::temp_dir().join(format!("repo-antipat-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn ok() {}\n").unwrap();
+        let (findings, _) = scan_antipat(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            findings.is_empty(),
+            "clean file must produce no findings, got {} rules",
+            findings.len()
+        );
+    }
+
+    #[test]
+    fn scan_skips_cfg_test_modules() {
+        // Inline #[cfg(test)] modules are tests: their asserts/unwraps are
+        // owned by the lint floor (clippy/test builds), not antipat. Code
+        // after the test module is still scanned.
+        let dir = std::env::temp_dir().join(format!("repo-antipat-testmod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "fn real() { let _ = x.unwrap(); }\n#[cfg(test)]\nmod tests {\n    fn t() { y.unwrap(); }\n}\nfn after() { let _ = z.unwrap(); }\n";
+        std::fs::write(dir.join("a.rs"), src).unwrap();
+        let (findings, _) = scan_antipat(&dir, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<usize> = findings
+            .iter()
+            .flat_map(|f| f.hits.iter().map(|h| h.line))
+            .collect();
+        assert!(
+            lines.contains(&1),
+            "real code hit must be reported: {lines:?}"
+        );
+        assert!(
+            !lines.contains(&4),
+            "cfg(test) hit must be skipped: {lines:?}"
+        );
+        assert!(
+            lines.contains(&6),
+            "code after the test module must be reported: {lines:?}"
+        );
     }
 
     #[test]

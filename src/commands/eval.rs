@@ -14,10 +14,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::detect::Detector;
 use crate::observe;
 use crate::search::{self, index::Hit};
-use crate::Globals;
 
 #[derive(Args)]
 pub struct EvalArgs {
@@ -211,15 +209,7 @@ struct QueryLine {
 // runner
 // ---------------------------------------------------------------------------
 
-pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
-    let root = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", format!("Error: {e}").red());
-            return 1;
-        }
-    };
-
+pub fn run(root: &Path, args: &EvalArgs) -> i32 {
     if args.init {
         let path = PathBuf::from("eval.yaml");
         if path.exists() {
@@ -259,13 +249,17 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
         return 1;
     }
     let k = args.k.or(spec.k).unwrap_or(10);
+    if let Err(e) = validate_spec(&spec, k) {
+        eprintln!("{}", format!("Invalid eval spec: {e}").red());
+        return 1;
+    }
 
     // Ensure the index exists/current once, like `repo search` does.
-    if search::index::is_stale(&root)
-        || !search::index::index_dir(&root).is_some_and(|d| d.join("meta.json").exists())
+    if search::index::is_stale(root)
+        || !search::index::index_dir(root).is_some_and(|d| d.join("meta.json").exists())
     {
         eprintln!("{}", "Updating index…".cyan());
-        if let Err(e) = search::index::build(&root, false) {
+        if let Err(e) = search::index::build(root, false) {
             eprintln!("{}", format!("Error: {e}").red());
             return 1;
         }
@@ -287,7 +281,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
 
         for q in &spec.queries {
             let outcome = search::run_query(search::QueryRequest {
-                root: &root,
+                root,
                 query: &q.q,
                 limit: k,
                 lang: None,
@@ -351,7 +345,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
 
     // Persist the full report; link it from a summary telemetry event.
     let mut report_path = None;
-    if let Some(dir) = search_report_dir(&root) {
+    if let Some(dir) = search_report_dir(root) {
         let _ = std::fs::create_dir_all(&dir);
         let stamp: String = report
             .ran_at
@@ -371,7 +365,7 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
         );
     }
     observe::append_event(
-        &root,
+        root,
         "eval_run",
         json!({"k": k, "queries": spec.queries.len(), "modes": modes_summary, "report": report_path}),
     );
@@ -400,8 +394,8 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
             m.recall,
             m.mrr,
             m.ndcg,
-            fmt_ms(m.p50_ms),
-            fmt_ms(m.p95_ms),
+            crate::commands::metrics::fmt_ms(m.p50_ms),
+            crate::commands::metrics::fmt_ms(m.p95_ms),
             m.errors,
         );
     }
@@ -411,18 +405,46 @@ pub fn run(_d: &Detector, _g: &Globals, args: &EvalArgs) -> i32 {
     0
 }
 
+/// Reject specs that cannot measure anything or would corrupt the
+/// scores: k must be positive, every query must name at least one
+/// expected result, line ranges must not be inverted, and grades must
+/// be finite and non-negative (a NaN grade poisons every aggregate).
+fn validate_spec(spec: &EvalSpec, k: usize) -> Result<(), String> {
+    if k == 0 {
+        return Err("k must be at least 1".to_string());
+    }
+    for q in &spec.queries {
+        if q.q.trim().is_empty() {
+            return Err("a query has empty `q`".to_string());
+        }
+        if q.relevant.is_empty() {
+            return Err(format!("query '{}' has no relevant expectations", q.q));
+        }
+        for r in &q.relevant {
+            if let Some((lo, hi)) = r.lines {
+                if lo > hi {
+                    return Err(format!(
+                        "query '{}': inverted line range {lo}..{hi} for {}",
+                        q.q, r.path
+                    ));
+                }
+            }
+            let grade = r.grade();
+            if !grade.is_finite() || grade < 0.0 {
+                return Err(format!(
+                    "query '{}': grade for {} must be finite and >= 0, got {grade}",
+                    q.q, r.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sorted(v: &[u64]) -> Vec<u64> {
     let mut out = v.to_vec();
     out.sort_unstable();
     out
-}
-
-fn fmt_ms(ms: u64) -> String {
-    if ms >= 10_000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    } else {
-        format!("{ms}ms")
-    }
 }
 
 fn search_report_dir(root: &Path) -> Option<PathBuf> {
@@ -510,6 +532,46 @@ mod tests {
         assert_eq!(s.matched, 0, "relevant hit at rank 6 is beyond k=5");
         assert_eq!(s.recall, 0.0);
         assert_eq!(s.mrr, 0.0);
+    }
+
+    fn spec_with(q: &str, relevant: Vec<RelevantSpec>) -> EvalSpec {
+        EvalSpec {
+            k: None,
+            queries: vec![QuerySpec {
+                q: q.to_string(),
+                relevant,
+            }],
+        }
+    }
+
+    #[test]
+    fn validate_spec_rejects_unmeasurable_specs() {
+        assert!(validate_spec(&spec_with("q", vec![spec("a.rs", None, 1.0)]), 10).is_ok());
+        assert_eq!(
+            validate_spec(&spec_with("q", vec![spec("a.rs", None, 1.0)]), 0).unwrap_err(),
+            "k must be at least 1"
+        );
+        assert!(validate_spec(&spec_with("  ", vec![spec("a.rs", None, 1.0)]), 10).is_err());
+        assert!(
+            validate_spec(&spec_with("q", vec![]), 10).is_err(),
+            "no expectations measures nothing"
+        );
+        assert!(
+            validate_spec(&spec_with("q", vec![spec("a.rs", Some((50, 10)), 1.0)]), 10).is_err(),
+            "inverted lines"
+        );
+        assert!(
+            validate_spec(&spec_with("q", vec![spec("a.rs", None, -1.0)]), 10).is_err(),
+            "negative grade"
+        );
+        assert!(
+            validate_spec(&spec_with("q", vec![spec("a.rs", None, f32::NAN)]), 10).is_err(),
+            "NaN grade"
+        );
+        assert!(
+            validate_spec(&spec_with("q", vec![spec("a.rs", None, f32::INFINITY)]), 10).is_err(),
+            "infinite grade"
+        );
     }
 
     #[test]
